@@ -269,8 +269,8 @@ jobs:
           if ($nsis.Length -gt 50MB) { throw "NSIS installer unexpectedly exceeded 50 MiB ($sizeMb MiB)" }
 
   macos-package-check:
-    name: macOS Apple Silicon & Intel Verification (macOS 14)
-    runs-on: macos-14
+    name: macOS Apple Silicon & Intel Verification (macOS 15)
+    runs-on: macos-15
     needs: protocol-and-unit-tests
     steps:
       - name: Checkout repository

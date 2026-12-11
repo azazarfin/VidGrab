@@ -349,7 +349,7 @@ jobs:
 
   build-macos:
     name: Build macOS ${{ matrix.arch_label }} (.dmg & Update Bundle)
-    runs-on: macos-14
+    runs-on: macos-15
     needs: release-meta
     strategy:
       fail-fast: false
