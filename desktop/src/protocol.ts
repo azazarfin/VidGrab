@@ -18,6 +18,12 @@ export interface ApplicationStatus {
   shortcut?: string;
 }
 
+export interface BrowserProfile {
+  id: string;
+  name: string;
+  is_last_used: boolean;
+}
+
 export interface BrowserTargetStatus {
   id: string;
   name: string;
@@ -26,6 +32,9 @@ export interface BrowserTargetStatus {
   state: 'missing' | 'registered' | 'conflict';
   manifest_path: string;
   sandboxed?: string | null;
+  flatpak_id?: string | null;
+  profiles?: BrowserProfile[];
+  extension_installed?: boolean;
 }
 
 export interface BrowserConnection {
@@ -92,6 +101,9 @@ export interface ExtensionAssetsInfo {
   firefox_dir?: string | null;
   firefox_zip?: string | null;
   firefox_signed_xpi?: string | null;
+  crx_path?: string | null;
+  crx_extension_id?: string | null;
+  crx_version?: string | null;
   chrome_store_id?: string | null;
   edge_store_id?: string | null;
   firefox_amo_url?: string | null;
@@ -101,12 +113,14 @@ export interface ExtensionInstallPlan {
   browser_id: string;
   browser_name: string;
   family: 'chromium' | 'firefox' | string;
-  mode: 'store_external' | 'firefox_signed_xpi' | 'firefox_amo' | 'unpacked_guided' | string;
+  mode: 'elevated_system_install' | 'elevated_uninstall' | 'store_external' | 'firefox_signed_xpi' | 'firefox_amo' | 'unpacked_guided' | string;
+  elevated?: boolean;
   registered_external: boolean;
   browser_launched: boolean;
   folder_path?: string | null;
   extensions_url: string;
   store_url?: string | null;
+  applied_browsers?: string[];
   message: string;
 }
 
@@ -302,8 +316,33 @@ export function revealExtensionFolderNative(family?: 'chromium' | 'firefox'): Pr
   return invoke<string>('reveal_extension_folder', family ? { family } : {});
 }
 
-export function installBrowserExtensionNative(browserId: string): Promise<ExtensionInstallResult> {
-  return invoke<ExtensionInstallResult>('install_browser_extension', { browserId });
+export function installBrowserExtensionNative(options: {
+  browserIds: string[];
+  profileDir?: string;
+  manual?: boolean;
+}): Promise<ExtensionInstallResult> {
+  return invoke<ExtensionInstallResult>('install_browser_extension', {
+    browserId: options.browserIds[0] ?? null,
+    browserIds: options.browserIds,
+    profileDir: options.profileDir ?? null,
+    manual: Boolean(options.manual),
+  });
+}
+
+export function uninstallBrowserExtensionNative(browserIds: string[]): Promise<ExtensionInstallResult> {
+  return invoke<ExtensionInstallResult>('uninstall_browser_extension', { browserIds });
+}
+
+export function openBrowserProfileNative(
+  browserId: string,
+  profileDir?: string,
+  url?: string,
+): Promise<boolean> {
+  return invoke<boolean>('open_browser_profile', {
+    browserId,
+    profileDir: profileDir ?? null,
+    url: url ?? null,
+  });
 }
 
 export function installAppImageNative(): Promise<ApplicationStatus> {

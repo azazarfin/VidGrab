@@ -61,6 +61,15 @@ fn bridge(config: &HostConfig, path: &PathBuf, request: &protocol::Request) -> s
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if arguments.len() == 2 && arguments[0] == "--apply-extension-install" {
+        let plan_path = PathBuf::from(&arguments[1]);
+        let raw = std::fs::read(&plan_path)?;
+        let plan: vidgrab_supervisor::installation::extension_install::ElevatedInstallPlan =
+            serde_json::from_slice(&raw)?;
+        let report = vidgrab_supervisor::installation::extension_install::apply_elevated_plan(&plan)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let config_path = if arguments.first().is_some_and(|arg| arg == "--config") {
         if arguments.len() < 3 { return Err("Missing isolated-test configuration/caller".into()); }
         let path = PathBuf::from(arguments.remove(1));

@@ -40,6 +40,18 @@ class ComponentPackagingTests(OfflineTestCase):
         self.assertTrue((tauri / "resources" / "extension" / "chromium" / "manifest.json").is_file())
         self.assertTrue((tauri / "resources" / "extension" / "firefox" / "manifest.json").is_file())
         self.assertTrue((tauri / "resources" / "extension" / "vidgrab-firefox-extension.zip").is_file())
+        crx_path = tauri / "resources" / "extension" / "vidgrab-chromium-extension.crx"
+        crx_info_path = tauri / "resources" / "extension" / "crx-info.json"
+        import json
+        import struct
+        self.assertTrue(crx_path.is_file())
+        self.assertTrue(crx_info_path.is_file())
+        raw_crx = crx_path.read_bytes()
+        self.assertEqual(raw_crx[:4], b"Cr24")
+        self.assertEqual(struct.unpack("<I", raw_crx[4:8])[0], 3)
+        crx_info = json.loads(crx_info_path.read_text(encoding="utf-8"))
+        self.assertRegex(crx_info["extension_id"], r"^[a-p]{32}$")
+        self.assertEqual(crx_info["version"], "1.0.0")
         native = tauri / "binaries" / "vidgrab-native-host-x86_64-unknown-linux-gnu"
         self.assertEqual(native.read_bytes(), b"native-host")
         if os.name != "nt":

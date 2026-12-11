@@ -239,6 +239,13 @@ pub fn unregister(dirs: &UserDirs) -> io::Result<usize> {
 pub enum ManifestState { Missing, Registered, Conflict }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct BrowserProfile {
+    pub id: String,
+    pub name: String,
+    pub is_last_used: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BrowserTargetStatus {
     pub id: String,
     pub name: String,
@@ -248,6 +255,12 @@ pub struct BrowserTargetStatus {
     pub manifest_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandboxed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flatpak_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<BrowserProfile>,
+    #[serde(default)]
+    pub extension_installed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,12 +325,19 @@ struct BrowserSpec {
     name: &'static str,
     firefox: bool,
     sandboxed: Option<&'static str>,
+    #[allow(dead_code)]
+    flatpak_id: Option<&'static str>,
     config_root: PathBuf,
     manifest_path: PathBuf,
     binaries: &'static [&'static str],
+    #[allow(dead_code)]
+    app_paths: &'static [&'static str],
 }
 
 fn binary_on_path(names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
     let Some(path_var) = std::env::var_os("PATH") else { return false; };
     for dir in std::env::split_paths(&path_var) {
         for name in names {
@@ -325,6 +345,78 @@ fn binary_on_path(names: &[&str]) -> bool {
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn flatpak_installed(app_id: &str, dirs: &UserDirs) -> bool {
+    Path::new("/var/lib/flatpak/app").join(app_id).is_dir()
+        || dirs.data_home.join("flatpak/app").join(app_id).is_dir()
+        || dirs.home.join(".var/app").join(app_id).is_dir()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_installed(names: &[&str], dirs: &UserDirs) -> bool {
+    names.iter().any(|name| {
+        Path::new("/Applications").join(name).is_dir()
+            || dirs.home.join("Applications").join(name).is_dir()
+    })
+}
+
+#[cfg(windows)]
+fn windows_exe_installed(rel_paths: &[&str]) -> bool {
+    let roots = [
+        std::env::var_os("PROGRAMFILES").map(PathBuf::from),
+        std::env::var_os("PROGRAMFILES(X86)").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    ];
+    for root in roots.into_iter().flatten() {
+        for rel in rel_paths {
+            if root.join(rel).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_chromium_profiles(config_root: &Path) -> Vec<BrowserProfile> {
+    let local_state = config_root.join("Local State");
+    let Ok(meta) = fs::symlink_metadata(&local_state) else { return Vec::new(); };
+    if meta.is_symlink() || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(&local_state) else { return Vec::new(); };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new(); };
+    let last_used = value
+        .pointer("/profile/last_used")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(cache) = value.pointer("/profile/info_cache").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<BrowserProfile> = cache
+        .iter()
+        .filter(|(key, _)| !key.is_empty() && !key.contains('/') && !key.contains('\\') && !key.contains(".."))
+        .map(|(key, entry)| {
+            let display = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(key);
+            BrowserProfile {
+                id: key.clone(),
+                name: display.to_owned(),
+                is_last_used: key == last_used,
+            }
+        })
+        .collect();
+    profiles.sort_by(|a, b| {
+        b.is_last_used
+            .cmp(&a.is_last_used)
+            .then_with(|| (b.id == "Default").cmp(&(a.id == "Default")))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    profiles
 }
 
 #[cfg(target_os = "linux")]
@@ -336,81 +428,242 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             name: "Google Chrome",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.config_home.join("google-chrome"),
             manifest_path: dirs.config_home.join("google-chrome/NativeMessagingHosts").join(&file),
             binaries: &["google-chrome", "google-chrome-stable"],
+            app_paths: &[],
         },
         BrowserSpec {
-            id: "chromium",
-            name: "Chromium",
+            id: "chrome_flatpak",
+            name: "Google Chrome (Flatpak)",
             firefox: false,
-            sandboxed: None,
-            config_root: dirs.config_home.join("chromium"),
-            manifest_path: dirs.config_home.join("chromium/NativeMessagingHosts").join(&file),
-            binaries: &["chromium", "chromium-browser"],
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("com.google.Chrome"),
+            config_root: dirs.home.join(".var/app/com.google.Chrome/config/google-chrome"),
+            manifest_path: dirs.home.join(".var/app/com.google.Chrome/config/google-chrome/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "brave",
             name: "Brave Browser",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.config_home.join("BraveSoftware/Brave-Browser"),
             manifest_path: dirs.config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&file),
             binaries: &["brave-browser", "brave"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "brave_flatpak",
+            name: "Brave Browser (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("com.brave.Browser"),
+            config_root: dirs.home.join(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+            manifest_path: dirs.home.join(".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "edge",
             name: "Microsoft Edge",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.config_home.join("microsoft-edge"),
             manifest_path: dirs.config_home.join("microsoft-edge/NativeMessagingHosts").join(&file),
             binaries: &["microsoft-edge", "microsoft-edge-stable"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "edge_flatpak",
+            name: "Microsoft Edge (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("com.microsoft.Edge"),
+            config_root: dirs.home.join(".var/app/com.microsoft.Edge/config/microsoft-edge"),
+            manifest_path: dirs.home.join(".var/app/com.microsoft.Edge/config/microsoft-edge/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "vivaldi",
             name: "Vivaldi",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.config_home.join("vivaldi"),
             manifest_path: dirs.config_home.join("vivaldi/NativeMessagingHosts").join(&file),
             binaries: &["vivaldi", "vivaldi-stable"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "vivaldi_flatpak",
+            name: "Vivaldi (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("com.vivaldi.Vivaldi"),
+            config_root: dirs.home.join(".var/app/com.vivaldi.Vivaldi/config/vivaldi"),
+            manifest_path: dirs.home.join(".var/app/com.vivaldi.Vivaldi/config/vivaldi/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.config_home.join("chromium"),
+            manifest_path: dirs.config_home.join("chromium/NativeMessagingHosts").join(&file),
+            binaries: &["chromium", "chromium-browser"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "chromium_flatpak",
+            name: "Chromium (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("org.chromium.Chromium"),
+            config_root: dirs.home.join(".var/app/org.chromium.Chromium/config/chromium"),
+            manifest_path: dirs.home.join(".var/app/org.chromium.Chromium/config/chromium/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "opera",
+            name: "Opera",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.config_home.join("opera"),
+            manifest_path: dirs.config_home.join("opera/NativeMessagingHosts").join(&file),
+            binaries: &["opera"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "opera_flatpak",
+            name: "Opera (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("com.opera.Opera"),
+            config_root: dirs.home.join(".var/app/com.opera.Opera/config/opera"),
+            manifest_path: dirs.home.join(".var/app/com.opera.Opera/config/opera/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "thorium",
+            name: "Thorium",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.config_home.join("thorium"),
+            manifest_path: dirs.config_home.join("thorium/NativeMessagingHosts").join(&file),
+            binaries: &["thorium-browser", "thorium"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "ungoogled_chromium_flatpak",
+            name: "Ungoogled Chromium (Flatpak)",
+            firefox: false,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("io.github.ungoogled_software.ungoogled_chromium"),
+            config_root: dirs.home.join(".var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium"),
+            manifest_path: dirs.home.join(".var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium/NativeMessagingHosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "firefox",
             name: "Mozilla Firefox",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.home.join(".mozilla"),
             manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
             binaries: &["firefox"],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "firefox_flatpak",
             name: "Firefox (Flatpak)",
             firefox: true,
             sandboxed: Some("flatpak"),
+            flatpak_id: Some("org.mozilla.firefox"),
             config_root: dirs.home.join(".var/app/org.mozilla.firefox"),
             manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
             binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "zen",
             name: "Zen Browser",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.home.join(".zen"),
             manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
             binaries: &["zen-browser", "zen"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "zen_flatpak",
+            name: "Zen Browser (Flatpak)",
+            firefox: true,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("app.zen_browser.zen"),
+            config_root: dirs.home.join(".var/app/app.zen_browser.zen/.zen"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
         },
         BrowserSpec {
             id: "librewolf",
             name: "LibreWolf",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.home.join(".librewolf"),
             manifest_path: dirs.home.join(".librewolf/native-messaging-hosts").join(&file),
             binaries: &["librewolf"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "librewolf_flatpak",
+            name: "LibreWolf (Flatpak)",
+            firefox: true,
+            sandboxed: Some("flatpak"),
+            flatpak_id: Some("io.gitlab.librewolf-community"),
+            config_root: dirs.home.join(".var/app/io.gitlab.librewolf-community/.librewolf"),
+            manifest_path: dirs.home.join(".librewolf/native-messaging-hosts").join(&file),
+            binaries: &[],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "floorp",
+            name: "Floorp",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.home.join(".floorp"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &["floorp"],
+            app_paths: &[],
+        },
+        BrowserSpec {
+            id: "waterfox",
+            name: "Waterfox",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.home.join(".waterfox"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &["waterfox"],
+            app_paths: &[],
         },
     ]
 }
@@ -425,116 +678,298 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             name: "Google Chrome",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("Google/Chrome"),
             manifest_path: app_support.join("Google/Chrome/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["Google Chrome.app"],
         },
         BrowserSpec {
             id: "brave",
             name: "Brave Browser",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("BraveSoftware/Brave-Browser"),
             manifest_path: app_support.join("BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["Brave Browser.app"],
         },
         BrowserSpec {
             id: "edge",
             name: "Microsoft Edge",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("Microsoft Edge"),
             manifest_path: app_support.join("Microsoft Edge/NativeMessagingHosts").join(&host_json),
             binaries: &[],
-        },
-        BrowserSpec {
-            id: "chromium",
-            name: "Chromium",
-            firefox: false,
-            sandboxed: None,
-            config_root: app_support.join("Chromium"),
-            manifest_path: app_support.join("Chromium/NativeMessagingHosts").join(&host_json),
-            binaries: &[],
+            app_paths: &["Microsoft Edge.app"],
         },
         BrowserSpec {
             id: "vivaldi",
             name: "Vivaldi",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("Vivaldi"),
             manifest_path: app_support.join("Vivaldi/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["Vivaldi.app"],
+        },
+        BrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: app_support.join("Chromium"),
+            manifest_path: app_support.join("Chromium/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+            app_paths: &["Chromium.app"],
+        },
+        BrowserSpec {
+            id: "opera",
+            name: "Opera",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: app_support.join("com.operasoftware.Opera"),
+            manifest_path: app_support.join("Google/Chrome/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+            app_paths: &["Opera.app"],
+        },
+        BrowserSpec {
+            id: "opera_gx",
+            name: "Opera GX",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: app_support.join("com.operasoftware.OperaGX"),
+            manifest_path: app_support.join("Google/Chrome/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+            app_paths: &["Opera GX.app"],
+        },
+        BrowserSpec {
+            id: "arc",
+            name: "Arc",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: app_support.join("Arc/User Data"),
+            manifest_path: app_support.join("Google/Chrome/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+            app_paths: &["Arc.app"],
         },
         BrowserSpec {
             id: "firefox",
             name: "Mozilla Firefox",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("Firefox"),
             manifest_path: app_support.join("Mozilla/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["Firefox.app"],
         },
         BrowserSpec {
             id: "zen",
             name: "Zen Browser",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("zen"),
             manifest_path: app_support.join("Mozilla/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["Zen Browser.app", "Zen.app"],
         },
         BrowserSpec {
             id: "librewolf",
             name: "LibreWolf",
             firefox: true,
             sandboxed: None,
+            flatpak_id: None,
             config_root: app_support.join("LibreWolf"),
             manifest_path: app_support.join("LibreWolf/NativeMessagingHosts").join(&host_json),
             binaries: &[],
+            app_paths: &["LibreWolf.app"],
+        },
+        BrowserSpec {
+            id: "waterfox",
+            name: "Waterfox",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: app_support.join("Waterfox"),
+            manifest_path: app_support.join("Mozilla/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+            app_paths: &["Waterfox.app"],
         },
     ]
 }
 
 #[cfg(windows)]
 fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
+    let roaming = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs.home.join(r"AppData\Roaming"));
     vec![
         BrowserSpec {
             id: "chrome",
             name: "Google Chrome",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.data_home.join(r"Google\Chrome\User Data"),
             manifest_path: dirs.bridge_dir().join("chrome.json"),
             binaries: &[],
-        },
-        BrowserSpec {
-            id: "brave",
-            name: "Brave Browser",
-            firefox: false,
-            sandboxed: None,
-            config_root: dirs.data_home.join(r"BraveSoftware\Brave-Browser\User Data"),
-            manifest_path: dirs.bridge_dir().join("chrome.json"),
-            binaries: &[],
+            app_paths: &[r"Google\Chrome\Application\chrome.exe"],
         },
         BrowserSpec {
             id: "edge",
             name: "Microsoft Edge",
             firefox: false,
             sandboxed: None,
+            flatpak_id: None,
             config_root: dirs.data_home.join(r"Microsoft\Edge\User Data"),
             manifest_path: dirs.bridge_dir().join("chrome.json"),
             binaries: &[],
+            app_paths: &[r"Microsoft\Edge\Application\msedge.exe"],
+        },
+        BrowserSpec {
+            id: "brave",
+            name: "Brave Browser",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.data_home.join(r"BraveSoftware\Brave-Browser\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+            app_paths: &[r"BraveSoftware\Brave-Browser\Application\brave.exe"],
+        },
+        BrowserSpec {
+            id: "vivaldi",
+            name: "Vivaldi",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.data_home.join(r"Vivaldi\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+            app_paths: &[r"Vivaldi\Application\vivaldi.exe"],
+        },
+        BrowserSpec {
+            id: "opera",
+            name: "Opera",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join(r"Opera Software\Opera Stable"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+            app_paths: &[r"Programs\Opera\opera.exe", r"Opera\opera.exe"],
+        },
+        BrowserSpec {
+            id: "opera_gx",
+            name: "Opera GX",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join(r"Opera Software\Opera GX Stable"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+            app_paths: &[r"Programs\Opera GX\opera.exe", r"Opera GX\opera.exe"],
+        },
+        BrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            firefox: false,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: dirs.data_home.join(r"Chromium\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+            app_paths: &[r"Chromium\Application\chrome.exe"],
         },
         BrowserSpec {
             id: "firefox",
             name: "Mozilla Firefox",
             firefox: true,
             sandboxed: None,
-            config_root: dirs.home.join(r"AppData\Roaming\Mozilla\Firefox"),
+            flatpak_id: None,
+            config_root: roaming.join(r"Mozilla\Firefox"),
             manifest_path: dirs.bridge_dir().join("firefox.json"),
             binaries: &[],
+            app_paths: &[r"Mozilla Firefox\firefox.exe"],
+        },
+        BrowserSpec {
+            id: "zen",
+            name: "Zen Browser",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join("zen"),
+            manifest_path: dirs.bridge_dir().join("firefox.json"),
+            binaries: &[],
+            app_paths: &[r"Zen Browser\zen.exe"],
+        },
+        BrowserSpec {
+            id: "librewolf",
+            name: "LibreWolf",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join("librewolf"),
+            manifest_path: dirs.bridge_dir().join("firefox.json"),
+            binaries: &[],
+            app_paths: &[r"LibreWolf\librewolf.exe"],
+        },
+        BrowserSpec {
+            id: "floorp",
+            name: "Floorp",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join("Floorp"),
+            manifest_path: dirs.bridge_dir().join("firefox.json"),
+            binaries: &[],
+            app_paths: &[r"Ablaze Floorp\floorp.exe"],
+        },
+        BrowserSpec {
+            id: "waterfox",
+            name: "Waterfox",
+            firefox: true,
+            sandboxed: None,
+            flatpak_id: None,
+            config_root: roaming.join("Waterfox"),
+            manifest_path: dirs.bridge_dir().join("firefox.json"),
+            binaries: &[],
+            app_paths: &[r"Waterfox\waterfox.exe"],
         },
     ]
+}
+
+fn spec_is_installed(spec: &BrowserSpec, dirs: &UserDirs) -> bool {
+    if spec.config_root.is_dir() || binary_on_path(spec.binaries) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(app_id) = spec.flatpak_id {
+        if flatpak_installed(app_id, dirs) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !spec.app_paths.is_empty() && macos_app_installed(spec.app_paths, dirs) {
+        return true;
+    }
+    #[cfg(windows)]
+    if !spec.app_paths.is_empty() && windows_exe_installed(spec.app_paths) {
+        return true;
+    }
+    let _ = dirs;
+    false
 }
 
 pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
@@ -542,10 +977,10 @@ pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
     let custom_origins = load_connection_preference(&dirs.connection_path())
         .map(|p| p.custom_chrome_origins)
         .unwrap_or_default();
-    browser_specs(dirs)
+    let mut rows: Vec<BrowserTargetStatus> = browser_specs(dirs)
         .into_iter()
         .map(|spec| {
-            let installed = spec.config_root.is_dir() || binary_on_path(spec.binaries);
+            let installed = spec_is_installed(&spec, dirs);
             let state = if !spec.manifest_path.exists() {
                 ManifestState::Missing
             } else if owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &custom_origins).unwrap_or(false) {
@@ -553,6 +988,12 @@ pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
             } else {
                 ManifestState::Conflict
             };
+            let profiles = if !spec.firefox && installed {
+                detect_chromium_profiles(&spec.config_root)
+            } else {
+                Vec::new()
+            };
+            let extension_installed = extension_install::is_extension_installed(spec.id, dirs);
             BrowserTargetStatus {
                 id: spec.id.to_owned(),
                 name: spec.name.to_owned(),
@@ -561,9 +1002,15 @@ pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
                 state,
                 manifest_path: spec.manifest_path.to_string_lossy().into_owned(),
                 sandboxed: spec.sandboxed.map(str::to_owned),
+                flatpak_id: spec.flatpak_id.map(str::to_owned),
+                profiles,
+                extension_installed,
             }
         })
-        .collect()
+        .collect();
+    // Put installed browsers first so the user immediately sees every browser on their system.
+    rows.sort_by(|a, b| b.installed.cmp(&a.installed));
+    rows
 }
 
 pub fn connect_selected(
@@ -597,7 +1044,7 @@ pub fn connect_selected(
     for spec in &specs {
         let selected = match browser_ids {
             Some(ids) => ids.iter().any(|id| id == spec.id),
-            None => spec.id == "chrome" || spec.id == "firefox" || spec.config_root.is_dir() || binary_on_path(spec.binaries),
+            None => spec.id == "chrome" || spec.id == "firefox" || spec_is_installed(spec, dirs),
         };
         if !selected || !written_paths.insert(spec.manifest_path.clone()) {
             continue;

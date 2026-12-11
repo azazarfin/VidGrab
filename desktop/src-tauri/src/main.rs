@@ -1248,63 +1248,157 @@ async fn extension_install_info(state: State<'_, DesktopState>) -> Result<Value,
     .map_err(|_| "Failed inspecting packaged extension assets".to_owned())?
 }
 
+fn resolve_elevated_helper(
+    app: &Path,
+    dirs: &UserDirs,
+    registration: Option<&(Layout, UserDirs, bool)>,
+) -> Result<PathBuf, String> {
+    let native_bin = if cfg!(windows) {
+        "vidgrab-native-host.exe"
+    } else {
+        "vidgrab-native-host"
+    };
+    // Prefer a system non-AppImage installed helper first (e.g., /usr/bin/vidgrab-native-host),
+    // then the user-owned non-FUSE bridge copy, then sibling of current app executable.
+    let mut candidates = Vec::new();
+    if let Some((layout, _, is_appimage)) = registration {
+        if !*is_appimage {
+            candidates.push(layout.native.clone());
+        }
+    }
+    candidates.push(dirs.bridge_dir().join(native_bin));
+    if let Some(parent) = app.parent() {
+        candidates.push(parent.join(native_bin));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| "Could not locate vidgrab-native-host helper for elevated extension install.".to_owned())
+}
+
 #[tauri::command]
 async fn install_browser_extension(
-    browser_id: String,
+    browser_id: Option<String>,
+    browser_ids: Option<Vec<String>>,
+    profile_dir: Option<String>,
+    manual: Option<bool>,
     state: State<'_, DesktopState>,
 ) -> Result<Value, String> {
+    let mut target_ids = browser_ids.unwrap_or_default();
+    if let Some(single) = browser_id {
+        if !single.is_empty() && !target_ids.contains(&single) {
+            target_ids.insert(0, single);
+        }
+    }
+    if target_ids.is_empty() {
+        return Err("Select at least one browser to install into".to_owned());
+    }
+
     let app = state.config.app.clone();
     let engine = state.config.engine.clone();
     let registration = state.registration.clone();
+    let use_manual = manual.unwrap_or(false);
+
     tauri::async_runtime::spawn_blocking(move || {
         let assets = installation::extension_install::locate_assets(&app, &engine);
+        if let Some(a) = assets.as_ref() {
+            installation::extension_install::start_crx_update_server(a);
+        }
         let mut updated_connection: Option<Value> = None;
         let mut bridge_error: Option<String> = None;
 
-        let dirs = if let Some(reg) = registration.as_ref() {
+        // Collect all Chromium extension IDs that should be allowed by NativeMessagingHosts automatically.
+        let mut auto_chrome_ids: Vec<String> = Vec::new();
+        if let Some(a) = assets.as_ref() {
+            for id in [
+                a.crx_extension_id.as_deref(),
+                a.chrome_store_id.as_deref(),
+                a.edge_store_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !auto_chrome_ids.iter().any(|existing| existing == id) {
+                    auto_chrome_ids.push(id.to_owned());
+                }
+            }
+        }
+
+        let (dirs, helper_exe) = if let Some(reg) = registration.as_ref() {
             let selected = reg.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
             let current = installation::connection_status(&selected.0, &selected.1).ok();
-            let needs_connect = match current.as_ref() {
-                Some(status) => {
-                    !status.enabled
-                        || !status.bridge_ready
-                        || status
-                            .browsers
-                            .iter()
-                            .find(|b| b.id == browser_id)
-                            .is_some_and(|b| b.state == ManifestState::Missing)
+            let mut merged_origins: Vec<String> = current
+                .as_ref()
+                .map(|c| c.custom_chrome_origins.clone())
+                .unwrap_or_default();
+            for id in &auto_chrome_ids {
+                let origin = format!("chrome-extension://{id}/");
+                if !merged_origins.contains(&origin) {
+                    merged_origins.push(origin);
                 }
-                None => true,
-            };
-            if needs_connect {
-                let mut ids = vec![browser_id.clone()];
-                #[cfg(windows)]
-                {
-                    for core in ["chrome", "firefox"] {
-                        if !ids.iter().any(|item| item == core) {
-                            ids.push(core.to_owned());
-                        }
-                    }
-                }
-                match installation::connect_selected(&selected.0, &selected.1, Some(&ids), None) {
-                    Ok(conn) => updated_connection = Some(json!(conn)),
-                    Err(error) => {
-                        bridge_error = Some(error.to_string());
-                        if let Some(prev) = current {
-                            updated_connection = Some(json!(prev));
-                        }
-                    }
-                }
-            } else if let Some(prev) = current {
-                updated_connection = Some(json!(prev));
             }
-            selected.1.clone()
+
+            #[allow(unused_mut)]
+            let mut connect_ids = target_ids.clone();
+            #[cfg(windows)]
+            {
+                for core in ["chrome", "firefox"] {
+                    if !connect_ids.iter().any(|item| item == core) {
+                        connect_ids.push(core.to_owned());
+                    }
+                }
+            }
+            match installation::connect_selected(
+                &selected.0,
+                &selected.1,
+                Some(&connect_ids),
+                Some(&merged_origins),
+            ) {
+                Ok(conn) => updated_connection = Some(json!(conn)),
+                Err(error) => {
+                    bridge_error = Some(error.to_string());
+                    if let Some(prev) = current {
+                        updated_connection = Some(json!(prev));
+                    }
+                }
+            }
+            let helper = resolve_elevated_helper(&app, &selected.1, Some(&selected));
+            (selected.1.clone(), helper)
         } else {
-            UserDirs::from_env().map_err(|error| error.to_string())?
+            let dirs = UserDirs::from_env().map_err(|error| error.to_string())?;
+            let helper = resolve_elevated_helper(&app, &dirs, None);
+            (dirs, helper)
         };
 
-        let plan = installation::extension_install::install_for_browser(&browser_id, &dirs, assets.as_ref())
-            .map_err(|error| error.to_string())?;
+        let plan = if use_manual {
+            installation::extension_install::install_manual_guided(
+                &target_ids[0],
+                profile_dir.as_deref(),
+                &dirs,
+                assets.as_ref(),
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            let helper = helper_exe?;
+            installation::extension_install::install_elevated_for_browsers(
+                &target_ids,
+                &helper,
+                &dirs,
+                assets.as_ref(),
+                profile_dir.as_deref(),
+            )
+            .map_err(|error| error.to_string())?
+        };
+
+        // Refresh connection_status so extension_installed badges update immediately!
+        if let Some(reg) = registration.as_ref() {
+            if let Ok(selected) = reg.lock() {
+                if let Ok(fresh) = installation::connection_status(&selected.0, &selected.1) {
+                    updated_connection = Some(json!(fresh));
+                }
+            }
+        }
+
         let mut folder_opened = false;
         if plan.mode == "unpacked_guided" {
             if let Some(folder) = plan.folder_path.as_deref() {
@@ -1320,6 +1414,69 @@ async fn install_browser_extension(
     })
     .await
     .map_err(|_| "Extension installation helper failed".to_owned())?
+}
+
+#[tauri::command]
+async fn uninstall_browser_extension(
+    browser_ids: Vec<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    if browser_ids.is_empty() {
+        return Err("Select at least one browser to uninstall from".to_owned());
+    }
+    let app = state.config.app.clone();
+    let engine = state.config.engine.clone();
+    let registration = state.registration.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let assets = installation::extension_install::locate_assets(&app, &engine);
+        let helper = if let Some(reg) = registration.as_ref() {
+            let selected = reg.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
+            resolve_elevated_helper(&app, &selected.1, Some(&selected))?
+        } else {
+            let dirs = UserDirs::from_env().map_err(|error| error.to_string())?;
+            resolve_elevated_helper(&app, &dirs, None)?
+        };
+        let plan = installation::extension_install::uninstall_elevated_for_browsers(
+            &browser_ids,
+            &helper,
+            assets.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut updated_connection: Option<Value> = None;
+        if let Some(reg) = registration.as_ref() {
+            if let Ok(selected) = reg.lock() {
+                if let Ok(fresh) = installation::connection_status(&selected.0, &selected.1) {
+                    updated_connection = Some(json!(fresh));
+                }
+            }
+        }
+        Ok(json!({
+            "plan": plan,
+            "folder_opened": false,
+            "browser_connection": updated_connection,
+            "bridge_error": Value::Null,
+        }))
+    })
+    .await
+    .map_err(|_| "Extension removal helper failed".to_owned())?
+}
+
+#[tauri::command]
+async fn open_browser_profile(
+    browser_id: String,
+    profile_dir: Option<String>,
+    url: Option<String>,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = url.unwrap_or_default();
+        Ok(installation::extension_install::launch_browser_target(
+            &browser_id,
+            &target,
+            profile_dir.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| "Failed launching browser".to_owned())?
 }
 
 #[tauri::command]
@@ -1471,6 +1628,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             parse_request_snippet,
             extension_install_info,
             install_browser_extension,
+            uninstall_browser_extension,
+            open_browser_profile,
             reveal_extension_folder,
             install_appimage,
             remove_application,
@@ -1520,6 +1679,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+            }
+            if let Some(assets) = installation::extension_install::locate_assets(&config.app, &config.engine) {
+                installation::extension_install::start_crx_update_server(&assets);
             }
             app.manage(DesktopState { config, stop, tray_available, registration, shutdown, maintenance, preferences });
             let handle = app.handle().clone();

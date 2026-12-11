@@ -1,11 +1,16 @@
 """Copy a staged native spike into Tauri's ignored resource directories."""
 
 import argparse
+import base64
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import secrets
 import shutil
+import struct
 import tempfile
 import sys
 import zipfile
@@ -32,6 +37,218 @@ def default_target() -> str:
     if sys.platform == "darwin":
         return MACOS_ARM64_TARGET if machine in ("arm64", "aarch64") else MACOS_X64_TARGET
     return LINUX_ARM64_TARGET if machine in ("aarch64", "arm64") else TARGET
+
+
+def _der_len(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _der_tlv(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _der_int(value: int) -> bytes:
+    raw = value.to_bytes((value.bit_length() + 7) // 8 or 1, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return _der_tlv(0x02, raw)
+
+
+def _der_read_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    tag = data[offset]
+    offset += 1
+    first = data[offset]
+    offset += 1
+    if first < 0x80:
+        length = first
+    else:
+        count = first & 0x7F
+        length = int.from_bytes(data[offset : offset + count], "big")
+        offset += count
+    return tag, data[offset : offset + length], offset + length
+
+
+def _parse_rsa_pem(pem_bytes: bytes) -> tuple[int, int, int]:
+    """Parse PKCS#1 or PKCS#8 unencrypted RSA private PEM into (n, e, d)."""
+    lines = [
+        line.strip()
+        for line in pem_bytes.decode("ascii").splitlines()
+        if line.strip() and not line.strip().startswith("-----")
+    ]
+    der = base64.b64decode("".join(lines))
+    tag, seq, _ = _der_read_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("Invalid RSA PEM sequence")
+    pos = 0
+    _, _, pos = _der_read_tlv(seq, pos)  # version
+    tag2, body2, pos = _der_read_tlv(seq, pos)
+    if tag2 == 0x30:
+        # PKCS#8 PrivateKeyInfo: version, algorithm, OCTET STRING containing PKCS#1 RSAPrivateKey
+        tag3, pkcs1_der, _ = _der_read_tlv(seq, pos)
+        if tag3 != 0x04:
+            raise ValueError("Invalid PKCS#8 private key payload")
+        _, seq, _ = _der_read_tlv(pkcs1_der, 0)
+        pos = 0
+        _, _, pos = _der_read_tlv(seq, pos)  # version
+        tag2, body2, pos = _der_read_tlv(seq, pos)
+    if tag2 != 0x02:
+        raise ValueError("Expected RSA modulus integer")
+    n = int.from_bytes(body2, "big")
+    _, e_bytes, pos = _der_read_tlv(seq, pos)
+    _, d_bytes, _ = _der_read_tlv(seq, pos)
+    return n, int.from_bytes(e_bytes, "big"), int.from_bytes(d_bytes, "big")
+
+
+def _is_probable_prime(n: int, rounds: int = 16) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    r, d = 0, n - 1
+    while d % 2 == 0:
+        r += 1
+        d //= 2
+    for _ in range(rounds):
+        a = secrets.randbelow(n - 3) + 2
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _generate_rsa_2048() -> tuple[int, int, int]:
+    e = 65537
+    while True:
+        p = 0
+        while True:
+            cand = secrets.randbits(1024) | (1 << 1023) | 1
+            if _is_probable_prime(cand):
+                p = cand
+                break
+        q = 0
+        while True:
+            cand = secrets.randbits(1024) | (1 << 1023) | 1
+            if cand != p and _is_probable_prime(cand):
+                q = cand
+                break
+        phi = (p - 1) * (q - 1)
+        if math.gcd(e, phi) == 1:
+            n = p * q
+            if n.bit_length() == 2048:
+                return n, e, pow(e, -1, phi)
+
+
+def _rsa_spki_der(n: int, e: int) -> bytes:
+    """Encode RSA (n, e) as X.509 SubjectPublicKeyInfo DER."""
+    rsa_pub = _der_tlv(0x30, _der_int(n) + _der_int(e))
+    # rsaEncryption OID 1.2.840.113549.1.1.1 + NULL
+    alg_id = _der_tlv(0x30, bytes.fromhex("06092a864886f70d0101010500"))
+    bit_string = _der_tlv(0x03, b"\x00" + rsa_pub)
+    return _der_tlv(0x30, alg_id + bit_string)
+
+
+def _rsa_sign_sha256_pkcs1v15(n: int, d: int, message: bytes) -> bytes:
+    """Sign message with RSASSA-PKCS1-v1_5 using SHA-256."""
+    digest = hashlib.sha256(message).digest()
+    # DigestInfo prefix for SHA-256 (RFC 8017 Section 9.2)
+    t = bytes.fromhex("3031300d060960864801650304020105000420") + digest
+    k = (n.bit_length() + 7) // 8
+    ps_len = k - len(t) - 3
+    if ps_len < 8:
+        raise ValueError("RSA key too small for SHA-256 PKCS#1 v1.5")
+    em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + t
+    sig = pow(int.from_bytes(em, "big"), d, n)
+    return sig.to_bytes(k, "big")
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def _pb_bytes(field_number: int, payload: bytes) -> bytes:
+    return _pb_varint((field_number << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _build_chromium_crx3(
+    chrome_manifest: dict,
+    shared_files: list[tuple[str, Path]],
+    staged_ext: Path,
+    scratch: Path,
+) -> None:
+    crx_manifest = dict(chrome_manifest)
+    crx_manifest.pop("key", None)
+    version = str(crx_manifest.get("version") or "1.0.0")
+    crx_manifest_bytes = (json.dumps(crx_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    fixed_time = (2026, 11, 20, 0, 0, 0)
+    zip_path = scratch / "chromium-crx-payload.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        entries = [("manifest.json", crx_manifest_bytes)] + [
+            (rel, src_file.read_bytes()) for rel, src_file in shared_files
+        ]
+        entries.sort(key=lambda item: item[0])
+        for arcname, payload in entries:
+            info = zipfile.ZipInfo(filename=arcname, date_time=fixed_time)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, payload)
+    zip_bytes = zip_path.read_bytes()
+
+    key_env = os.environ.get("VIDGRAB_CRX_KEY_PEM", "").strip()
+    key_candidates = [
+        *([] if not key_env else [Path(key_env)]),
+        ROOT / "packaging" / "signed" / "vidgrab-crx.pem",
+    ]
+    existing_key = next((p for p in key_candidates if p.is_file() and not p.is_symlink()), None)
+    if existing_key is not None:
+        n, e, d = _parse_rsa_pem(existing_key.read_bytes())
+    else:
+        n, e, d = _generate_rsa_2048()
+
+    pub_bytes = _rsa_spki_der(n, e)
+    crx_id_bytes = hashlib.sha256(pub_bytes).digest()[:16]
+    ext_id = "".join(chr(ord("a") + (b >> 4)) + chr(ord("a") + (b & 0xF)) for b in crx_id_bytes)
+
+    signed_header_data = _pb_bytes(1, crx_id_bytes)
+    sign_input = (
+        b"CRX3 SignedData\x00"
+        + struct.pack("<I", len(signed_header_data))
+        + signed_header_data
+        + zip_bytes
+    )
+    sig_bytes = _rsa_sign_sha256_pkcs1v15(n, d, sign_input)
+
+    proof = _pb_bytes(1, pub_bytes) + _pb_bytes(2, sig_bytes)
+    header = _pb_bytes(2, proof) + _pb_bytes(10000, signed_header_data)
+    crx_bytes = b"Cr24" + struct.pack("<II", 3, len(header)) + header + zip_bytes
+
+    (staged_ext / "vidgrab-chromium-extension.crx").write_bytes(crx_bytes)
+    (staged_ext / "crx-info.json").write_text(
+        json.dumps({"extension_id": ext_id, "version": version}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _stage_extension_resources(resources: Path) -> None:
@@ -108,6 +325,9 @@ def _stage_extension_resources(resources: Path) -> None:
                 info.create_system = 3
                 info.external_attr = 0o644 << 16
                 zf.writestr(info, payload)
+
+        # Build a signed CRX3 package for 1-click system/policy Chromium installs.
+        _build_chromium_crx3(chrome_manifest, shared_files, staged_ext, Path(scratch))
 
         # Optional Mozilla-signed .xpi slot for 1-click permanent Firefox sideload/install.
         signed_env = os.environ.get("VIDGRAB_SIGNED_FIREFOX_XPI", "").strip()

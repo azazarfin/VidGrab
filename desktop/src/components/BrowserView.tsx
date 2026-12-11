@@ -10,8 +10,9 @@ import {
   detectBrowsersNative,
   installBrowserExtensionNative,
   revealExtensionFolderNative,
+  uninstallBrowserExtensionNative,
 } from '../protocol';
-import { IconCheck, IconCopy, IconDownload, IconFolder, IconGlobe, IconPlus, IconX } from './Icons';
+import { IconCheck, IconCopy, IconDownload, IconFolder, IconGlobe, IconPlus, IconTrash, IconX } from './Icons';
 
 interface Props {
   browserConnection?: BrowserConnection;
@@ -34,6 +35,23 @@ const BROWSER_STATES = {
   registered: 'Registered',
   conflict: 'Another installation',
 };
+
+const FALLBACK_CHROMIUM: BrowserTargetStatus[] = [
+  { id: 'chrome', name: 'Google Chrome', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'brave', name: 'Brave Browser', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'edge', name: 'Microsoft Edge', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'vivaldi', name: 'Vivaldi', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'chromium', name: 'Chromium', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'opera', name: 'Opera', family: 'chromium', installed: false, state: 'missing', manifest_path: '' },
+];
+
+const FALLBACK_FIREFOX: BrowserTargetStatus[] = [
+  { id: 'firefox', name: 'Mozilla Firefox', family: 'firefox', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'zen', name: 'Zen Browser', family: 'firefox', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'librewolf', name: 'LibreWolf', family: 'firefox', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'floorp', name: 'Floorp', family: 'firefox', installed: false, state: 'missing', manifest_path: '' },
+  { id: 'waterfox', name: 'Waterfox', family: 'firefox', installed: false, state: 'missing', manifest_path: '' },
+];
 
 function formatHandshake(epochSecs?: number | null): string {
   if (!epochSecs) return 'Waiting for first click in extension';
@@ -60,15 +78,26 @@ export function BrowserView({
 }: Props) {
   const [detectedFallback, setDetectedFallback] = useState<BrowserTargetStatus[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedChromiumId, setSelectedChromiumId] = useState<string>('');
+  const [selectedFirefoxId, setSelectedFirefoxId] = useState<string>('');
+  const [selectedProfiles, setSelectedProfiles] = useState<Record<string, string>>({});
+  const [showUndetected, setShowUndetected] = useState(false);
   const [customIdInput, setCustomIdInput] = useState('');
   const [wizardMessage, setWizardMessage] = useState('');
   const [wizardError, setWizardError] = useState('');
   const [working, setWorking] = useState(false);
-  const [installingBrowser, setInstallingBrowser] = useState<string | null>(null);
+  const [installingTarget, setInstallingTarget] = useState<string | null>(null);
 
   const browsers: BrowserTargetStatus[] = browserConnection?.browsers?.length
     ? browserConnection.browsers
     : detectedFallback;
+
+  const chromiumBrowsers = browsers.filter(b => b.family === 'chromium').length
+    ? browsers.filter(b => b.family === 'chromium')
+    : FALLBACK_CHROMIUM;
+  const firefoxBrowsers = browsers.filter(b => b.family === 'firefox').length
+    ? browsers.filter(b => b.family === 'firefox')
+    : FALLBACK_FIREFOX;
 
   useEffect(() => {
     if (browserConnection?.browsers?.length) {
@@ -76,7 +105,7 @@ export function BrowserView({
         prev.length
           ? prev
           : browserConnection.browsers!
-              .filter(b => b.installed || b.state === 'registered' || b.id === 'chrome' || b.id === 'firefox')
+              .filter(b => b.installed || b.state === 'registered')
               .map(b => b.id)
       ));
       return;
@@ -100,6 +129,20 @@ export function BrowserView({
     return () => { cancelled = true; };
   }, [browserConnection]);
 
+  const chosenChromium = chromiumBrowsers.find(b => b.id === selectedChromiumId)
+    || chromiumBrowsers.find(b => b.installed)
+    || chromiumBrowsers[0];
+  const chosenFirefox = firefoxBrowsers.find(b => b.id === selectedFirefoxId)
+    || firefoxBrowsers.find(b => b.installed)
+    || firefoxBrowsers[0];
+
+  const installedBrowsers = browsers.filter(b => b.installed);
+  const undetectedBrowsers = browsers.filter(b => !b.installed);
+  const visibleBrowsers = (installedBrowsers.length > 0 && !showUndetected)
+    ? installedBrowsers
+    : browsers;
+  const selectedInstalledIds = selectedIds.filter(id => installedBrowsers.some(b => b.id === id));
+
   const registered = Boolean(
     browserConnection?.enabled
     && browserConnection.bridge_ready
@@ -108,19 +151,20 @@ export function BrowserView({
   );
 
   const chromeOrigin = browserConnection?.chrome_origin || 'chrome-extension://ikjpekhbbaehdhigakbahlhafaojbjpm/';
-  const chromeId = chromeOrigin.replace(/^chrome-extension:\/\//, '').replace(/\/$/, '');
+  const chromeId = extensionAssets?.crx_extension_id
+    || extensionAssets?.chrome_store_id
+    || chromeOrigin.replace(/^chrome-extension:\/\//, '').replace(/\/$/, '');
   const firefoxId = browserConnection?.firefox_id || 'vidgrab@azaz.local';
   const customOrigins = browserConnection?.custom_chrome_origins || [];
   const hasFlatpakFirefox = browsers.some(b => b.id === 'firefox_flatpak' && b.installed);
   const handshakeLive = Boolean(lastBrowserHandshake);
-  const primaryChromium = browsers.find(b => b.family === 'chromium' && b.installed)
-    || browsers.find(b => b.id === 'chrome')
-    || { id: 'chrome', name: 'Google Chrome', family: 'chromium', installed: false, state: 'missing' as const, manifest_path: '' };
-  const primaryFirefox = browsers.find(b => b.family === 'firefox' && b.installed)
-    || browsers.find(b => b.id === 'firefox')
-    || { id: 'firefox', name: 'Mozilla Firefox', family: 'firefox', installed: false, state: 'missing' as const, manifest_path: '' };
-  const hasChromiumStore = Boolean(extensionAssets?.chrome_store_id || extensionAssets?.edge_store_id);
   const hasSignedFirefox = Boolean(extensionAssets?.firefox_signed_xpi || extensionAssets?.firefox_amo_url);
+
+  function profileFor(browser: BrowserTargetStatus): string | undefined {
+    const explicit = selectedProfiles[browser.id];
+    if (explicit) return explicit;
+    return browser.profiles?.[0]?.id;
+  }
 
   async function copyText(text: string, label: string) {
     try {
@@ -154,13 +198,21 @@ export function BrowserView({
     }
   }
 
-  async function handleInstallExtension(browserId: string) {
-    setInstallingBrowser(browserId);
+  async function handleInstallExtension(
+    browserIds: string[],
+    options?: { profileDir?: string; manual?: boolean; labelKey?: string },
+  ) {
+    if (!browserIds.length) return;
+    setInstallingTarget(options?.labelKey || browserIds.join(','));
     setWorking(true);
     setWizardError('');
     setWizardMessage('');
     try {
-      const result = await installBrowserExtensionNative(browserId);
+      const result = await installBrowserExtensionNative({
+        browserIds,
+        profileDir: options?.profileDir,
+        manual: options?.manual,
+      });
       if (result.browser_connection) {
         onUpdateBrowserConnection?.(result.browser_connection);
       }
@@ -184,7 +236,27 @@ export function BrowserView({
     } catch (reason) {
       setWizardError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      setInstallingBrowser(null);
+      setInstallingTarget(null);
+      setWorking(false);
+    }
+  }
+
+  async function handleUninstallExtension(browserIds: string[]) {
+    if (!browserIds.length) return;
+    setInstallingTarget(`remove:${browserIds.join(',')}`);
+    setWorking(true);
+    setWizardError('');
+    setWizardMessage('');
+    try {
+      const result = await uninstallBrowserExtensionNative(browserIds);
+      if (result.browser_connection) {
+        onUpdateBrowserConnection?.(result.browser_connection);
+      }
+      setWizardMessage(result.plan.message);
+    } catch (reason) {
+      setWizardError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setInstallingTarget(null);
       setWorking(false);
     }
   }
@@ -246,65 +318,139 @@ export function BrowserView({
         </div>
 
         <p className="helper">
-          Connecting a browser takes two parts: registering VidGrab’s native bridge here, then adding the VidGrab extension inside your browser.
+          Select any detected browser (native or Flatpak) and click <strong>1-Click Install</strong> to register the native bridge and install the VidGrab extension across all profiles.
         </p>
 
-        {/* Step 1: Auto-detected browser list & native bridge registration */}
+        {/* Step 1: Detected browsers (native + Flatpak) with 1-click install, profile selector & bridge registration */}
         <div className="wizard-step">
           <div className="step-header">
             <span className={`step-badge ${registered ? 'done' : ''}`}>
               {registered ? <IconCheck size={13} /> : '1'}
             </span>
             <div>
-              <h3>Register native bridge</h3>
-              <p className="helper">Allows the browser extension to send videos and volatile Bearer/cookie auth directly to VidGrab.</p>
+              <h3>Detected browsers &amp; 1-click install</h3>
+              <p className="helper">
+                1-Click Install requests administrator permission (sudo / UAC) once to install VidGrab’s extension policy and native bridge cleanly for your chosen browsers.
+              </p>
             </div>
           </div>
 
           {browserConnection ? (
             <>
               {browsers.length > 0 ? (
-                <div className="browser-grid" role="list" aria-label="Detected browsers">
-                  {browsers.map(item => {
-                    const checked = selectedIds.includes(item.id);
-                    return (
-                      <div className={`browser-row ${item.installed ? 'is-installed' : ''}`} key={item.id} role="listitem">
-                        <label className="checkbox-label">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={busy || working}
-                            onChange={event => {
-                              const on = event.target.checked;
-                              setSelectedIds(prev => (on ? [...new Set([...prev, item.id])] : prev.filter(id => id !== item.id)));
-                            }}
-                          />
-                          <span className="browser-name">{item.name}</span>
-                        </label>
-                        <div className="browser-row-badges">
-                          <span className={`tag ${item.installed ? 'tag-success' : 'tag-muted'}`}>
-                            {item.installed ? 'Installed' : 'Not detected'}
-                          </span>
-                          <span className={`tag ${item.state === 'registered' ? 'tag-accent' : item.state === 'conflict' ? 'tag-error' : 'tag-muted'}`}>
-                            {BROWSER_STATES[item.state]}
-                          </span>
-                          {item.installed && (
-                            <button
-                              className="secondary compact"
-                              type="button"
+                <>
+                  <div className="browser-grid" role="list" aria-label="Detected browsers">
+                    {visibleBrowsers.map(item => {
+                      const checked = selectedIds.includes(item.id);
+                      const hasProfiles = Boolean(item.profiles && item.profiles.length > 1);
+                      const chosenProfile = profileFor(item);
+                      return (
+                        <div className={`browser-row ${item.installed ? 'is-installed' : ''}`} key={item.id} role="listitem">
+                          <label className="checkbox-label">
+                            <input
+                              type="checkbox"
+                              checked={checked}
                               disabled={busy || working}
-                              data-install-browser={item.id}
-                              onClick={() => void handleInstallExtension(item.id)}
-                            >
-                              <IconDownload size={13} />
-                              <span>{installingBrowser === item.id ? 'Opening…' : 'Install extension'}</span>
-                            </button>
-                          )}
+                              onChange={event => {
+                                const on = event.target.checked;
+                                setSelectedIds(prev => (on ? [...new Set([...prev, item.id])] : prev.filter(id => id !== item.id)));
+                              }}
+                            />
+                            <span className="browser-name">{item.name}</span>
+                          </label>
+                          <div className="browser-row-badges">
+                            {item.sandboxed && <span className="tag tag-muted">{item.sandboxed}</span>}
+                            <span className={`tag ${item.installed ? 'tag-success' : 'tag-muted'}`}>
+                              {item.installed ? 'Installed' : 'Not detected'}
+                            </span>
+                            <span className={`tag ${item.state === 'registered' ? 'tag-accent' : item.state === 'conflict' ? 'tag-error' : 'tag-muted'}`}>
+                              {BROWSER_STATES[item.state]}
+                            </span>
+                            {item.extension_installed && (
+                              <span className="tag tag-success">Extension active</span>
+                            )}
+                            {item.installed && hasProfiles && (
+                              <select
+                                className="profile-select"
+                                aria-label={`Profile for ${item.name}`}
+                                value={chosenProfile || ''}
+                                disabled={busy || working}
+                                onChange={event => {
+                                  const val = event.target.value;
+                                  setSelectedProfiles(prev => ({ ...prev, [item.id]: val }));
+                                }}
+                              >
+                                {item.profiles!.map(p => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name}{p.name !== p.id ? ` (${p.id})` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {item.installed && (
+                              <>
+                                <button
+                                  className="primary compact"
+                                  type="button"
+                                  disabled={busy || working}
+                                  data-install-browser={item.id}
+                                  onClick={() => void handleInstallExtension([item.id], { profileDir: chosenProfile })}
+                                >
+                                  <IconDownload size={13} />
+                                  <span>
+                                    {installingTarget === item.id
+                                      ? 'Installing…'
+                                      : item.extension_installed
+                                      ? 'Reinstall'
+                                      : '1-Click Install'}
+                                  </span>
+                                </button>
+                                {item.extension_installed && (
+                                  <button
+                                    className="ghost compact"
+                                    type="button"
+                                    disabled={busy || working}
+                                    data-uninstall-browser={item.id}
+                                    onClick={() => void handleUninstallExtension([item.id])}
+                                  >
+                                    <IconTrash size={13} />
+                                    <span>Remove</span>
+                                  </button>
+                                )}
+                                <button
+                                  className="ghost compact"
+                                  type="button"
+                                  disabled={busy || working}
+                                  data-manual-browser={item.id}
+                                  onClick={() => void handleInstallExtension([item.id], {
+                                    profileDir: chosenProfile,
+                                    manual: true,
+                                    labelKey: `manual:${item.id}`,
+                                  })}
+                                >
+                                  <span>Manual</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                  {installedBrowsers.length > 0 && undetectedBrowsers.length > 0 && (
+                    <div className="inline-actions">
+                      <button
+                        className="ghost compact"
+                        type="button"
+                        onClick={() => setShowUndetected(prev => !prev)}
+                      >
+                        {showUndetected
+                          ? 'Hide undetected browsers'
+                          : `Show ${undetectedBrowsers.length} other supported ${undetectedBrowsers.length === 1 ? 'browser' : 'browsers'}`}
+                      </button>
+                    </div>
+                  )}
+                </>
               ) : (
                 <dl className="kv-list browser-registration">
                   <div>
@@ -319,9 +465,25 @@ export function BrowserView({
               )}
 
               <div className="connection-actions">
-                {!registered && (
+                {selectedInstalledIds.length > 0 && (
                   <button
                     className="primary"
+                    type="button"
+                    disabled={busy || working}
+                    data-install-selected="true"
+                    onClick={() => void handleInstallExtension(selectedInstalledIds, { labelKey: 'batch' })}
+                  >
+                    <IconDownload size={15} />
+                    <span>
+                      {installingTarget === 'batch'
+                        ? 'Installing in selected browsers…'
+                        : `1-Click Install in selected (${selectedInstalledIds.length})`}
+                    </span>
+                  </button>
+                )}
+                {!registered && (
+                  <button
+                    className={selectedInstalledIds.length > 0 ? 'secondary' : 'primary'}
                     type="button"
                     disabled={busy || working}
                     data-connection-action="connect"
@@ -338,7 +500,7 @@ export function BrowserView({
                     disabled={busy || working || selectedIds.length === 0}
                     onClick={() => void handleConnectSelected()}
                   >
-                    Apply to selected browsers ({selectedIds.length})
+                    Apply bridge to selected ({selectedIds.length})
                   </button>
                 )}
                 {browserConnection.enabled && (
@@ -367,54 +529,102 @@ export function BrowserView({
           {browserConnectionError && <p className="error" role="alert">{browserConnectionError}</p>}
         </div>
 
-        {/* Step 2: 1-click extension installer + custom unpacked ID authorization */}
+        {/* Step 2: Explicit selector for ANY Chromium or Firefox browser + manual fallback */}
         <div className="wizard-step">
           <div className="step-header">
             <span className={`step-badge ${handshakeLive ? 'done' : ''}`}>
               {handshakeLive ? <IconCheck size={13} /> : '2'}
             </span>
             <div>
-              <h3>Install the VidGrab browser extension</h3>
+              <h3>Install in any specific browser</h3>
               <p className="helper">
-                VidGrab bundles ready-to-load Chromium and Firefox extensions inside the app. Use <strong>Install</strong> below to connect the bridge, open your browser, and load the extension in one step.
+                Pick any Chromium or Firefox browser (native or Flatpak). 1-Click Install uses system policies + VidGrab’s bundled signed CRX3 (asks sudo / UAC once) so you don’t need Developer Mode.
               </p>
             </div>
           </div>
 
           <div className="extension-install-columns">
             <div className="install-guide-col">
-              <h4>Chrome, Brave, Edge, Chromium &amp; Vivaldi</h4>
-              {hasChromiumStore ? (
-                <ol className="clean-steps">
-                  <li>Click <strong>Install in {primaryChromium.name}</strong> to register the external extension and open the store prompt.</li>
-                  <li>Click <strong>Add / Enable extension</strong> when your browser prompts you.</li>
-                </ol>
-              ) : (
-                <ol className="clean-steps">
-                  <li>Click <strong>Install in {primaryChromium.name}</strong> — VidGrab registers the bridge, opens <code>chrome://extensions</code>, opens the bundled <code>chromium/</code> folder, and copies its path.</li>
-                  <li>Turn on <strong>Developer mode</strong> (top right), click <strong>Load unpacked</strong>, and press <strong>Ctrl+V</strong> to select the folder.</li>
-                </ol>
-              )}
+              <h4>Chromium browsers (Chrome, Brave, Edge, Vivaldi, Opera)</h4>
+              <div className="browser-picker-stack">
+                <label className="picker-label" htmlFor="chromium-browser-select">Target browser</label>
+                <select
+                  id="chromium-browser-select"
+                  value={chosenChromium.id}
+                  disabled={busy || working}
+                  onChange={event => setSelectedChromiumId(event.target.value)}
+                >
+                  {chromiumBrowsers.map(b => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}{b.installed ? ' • Installed' : ''}
+                    </option>
+                  ))}
+                </select>
+                {chosenChromium.profiles && chosenChromium.profiles.length > 0 && (
+                  <>
+                    <label className="picker-label" htmlFor="chromium-profile-select">Browser profile (for manual launch)</label>
+                    <select
+                      id="chromium-profile-select"
+                      value={profileFor(chosenChromium) || ''}
+                      disabled={busy || working}
+                      onChange={event => {
+                        const val = event.target.value;
+                        setSelectedProfiles(prev => ({ ...prev, [chosenChromium.id]: val }));
+                      }}
+                    >
+                      {chosenChromium.profiles.map(p => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}{p.name !== p.id ? ` (${p.id})` : ''}{p.is_last_used ? ' • Last used' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
+              </div>
+              <ol className="clean-steps">
+                <li>Click <strong>1-Click Install</strong> below and approve the system sudo / UAC prompt once — works across all profiles with no Developer Mode.</li>
+                <li>Restart <strong>{chosenChromium.name}</strong> while VidGrab is open (or use <strong>Manual / Load unpacked</strong> to load the bundled <code>chromium/</code> folder without admin rights).</li>
+              </ol>
               <div className="inline-actions">
                 <button
                   className="primary compact"
                   type="button"
                   disabled={busy || working}
-                  onClick={() => void handleInstallExtension(primaryChromium.id)}
+                  data-picker-install-chromium="true"
+                  onClick={() => void handleInstallExtension([chosenChromium.id], {
+                    profileDir: profileFor(chosenChromium),
+                    labelKey: 'picker:chromium',
+                  })}
                 >
                   <IconDownload size={14} />
-                  <span>{installingBrowser === primaryChromium.id ? 'Opening…' : `Install in ${primaryChromium.name}`}</span>
+                  <span>
+                    {installingTarget === 'picker:chromium'
+                      ? 'Installing…'
+                      : `1-Click Install in ${chosenChromium.name}`}
+                  </span>
                 </button>
                 <button
                   className="secondary compact"
                   type="button"
                   disabled={busy || working}
+                  onClick={() => void handleInstallExtension([chosenChromium.id], {
+                    profileDir: profileFor(chosenChromium),
+                    manual: true,
+                    labelKey: 'picker:chromium-manual',
+                  })}
+                >
+                  <span>Manual / Load unpacked</span>
+                </button>
+                <button
+                  className="ghost compact"
+                  type="button"
+                  disabled={busy || working}
                   onClick={() => void handleOpenExtensionFolder('chromium')}
                 >
                   <IconFolder size={14} />
-                  <span>Open Chromium folder</span>
+                  <span>Open folder</span>
                 </button>
-                <button className="ghost compact" type="button" onClick={() => void copyText(chromeId, 'Chrome extension ID')}>
+                <button className="ghost compact" type="button" onClick={() => void copyText(chromeId, 'Chromium extension ID')}>
                   <IconCopy size={14} />
                   <span>Copy ID</span>
                 </button>
@@ -422,16 +632,31 @@ export function BrowserView({
             </div>
 
             <div className="install-guide-col">
-              <h4>Firefox, Zen &amp; LibreWolf</h4>
+              <h4>Firefox browsers (Firefox, Zen, LibreWolf, Floorp, Waterfox)</h4>
+              <div className="browser-picker-stack">
+                <label className="picker-label" htmlFor="firefox-browser-select">Target browser</label>
+                <select
+                  id="firefox-browser-select"
+                  value={chosenFirefox.id}
+                  disabled={busy || working}
+                  onChange={event => setSelectedFirefoxId(event.target.value)}
+                >
+                  {firefoxBrowsers.map(b => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}{b.installed ? ' • Installed' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
               {hasSignedFirefox ? (
                 <ol className="clean-steps">
-                  <li>Click <strong>Install in {primaryFirefox.name}</strong> — VidGrab sideloads the signed add-on and opens Firefox’s confirmation prompt.</li>
-                  <li>Click <strong>Add</strong> when Firefox asks to install VidGrab.</li>
+                  <li>Click <strong>1-Click Install</strong> below — VidGrab installs the Mozilla-signed add-on via browser policy and sideloading.</li>
+                  <li>Restart <strong>{chosenFirefox.name}</strong> and VidGrab appears automatically.</li>
                 </ol>
               ) : (
                 <ol className="clean-steps">
-                  <li>Click <strong>Install in {primaryFirefox.name}</strong> — VidGrab registers the bridge, opens <code>about:debugging#/runtime/this-firefox</code>, opens the bundled <code>firefox/</code> folder, and copies its path.</li>
-                  <li>Click <strong>Load Temporary Add-on…</strong> and pick <code>manifest.json</code> inside that folder.</li>
+                  <li>Click <strong>Install in {chosenFirefox.name}</strong> — VidGrab registers the native bridge, opens <code>about:debugging#/runtime/this-firefox</code>, opens the bundled <code>firefox/</code> folder, and copies its path.</li>
+                  <li>Click <strong>Load Temporary Add-on…</strong> and select <code>manifest.json</code> inside that folder.</li>
                 </ol>
               )}
               <div className="inline-actions">
@@ -439,10 +664,15 @@ export function BrowserView({
                   className="primary compact"
                   type="button"
                   disabled={busy || working}
-                  onClick={() => void handleInstallExtension(primaryFirefox.id)}
+                  data-picker-install-firefox="true"
+                  onClick={() => void handleInstallExtension([chosenFirefox.id], { labelKey: 'picker:firefox' })}
                 >
                   <IconDownload size={14} />
-                  <span>{installingBrowser === primaryFirefox.id ? 'Opening…' : `Install in ${primaryFirefox.name}`}</span>
+                  <span>
+                    {installingTarget === 'picker:firefox'
+                      ? 'Opening…'
+                      : `${hasSignedFirefox ? '1-Click Install' : 'Install'} in ${chosenFirefox.name}`}
+                  </span>
                 </button>
                 <button
                   className="secondary compact"
@@ -451,11 +681,11 @@ export function BrowserView({
                   onClick={() => void handleOpenExtensionFolder('firefox')}
                 >
                   <IconFolder size={14} />
-                  <span>Open Firefox folder</span>
+                  <span>Open folder</span>
                 </button>
                 <button className="ghost compact" type="button" onClick={() => void copyText(firefoxId, 'Firefox add-on ID')}>
                   <IconCopy size={14} />
-                  <span>Copy add-on ID ({firefoxId})</span>
+                  <span>Copy ID ({firefoxId})</span>
                 </button>
               </div>
             </div>

@@ -986,6 +986,25 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
   padding-top: 4px;
 }
 
+.browser-picker-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.picker-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.profile-select {
+  min-height: 30px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+  max-width: 190px;
+}
+
 .clean-steps {
   margin: 0;
   padding-left: 18px;
