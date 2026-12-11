@@ -236,11 +236,11 @@ export function getOptionalToolsStatus(): Promise<ToolsStatusSnapshot> {
   return invoke<ToolsStatusSnapshot>('tools_status');
 }
 
-export function installOptionalTool(tool: 'yt-dlp' | 'ffmpeg' | 'all'): Promise<ToolsStatusSnapshot> {
+export function installOptionalTool(tool: 'yt-dlp' | 'ffmpeg' | 'quickjs' | 'all'): Promise<ToolsStatusSnapshot> {
   return invoke<ToolsStatusSnapshot>('install_optional_tool', { tool });
 }
 
-export function removeOptionalTool(tool: 'yt-dlp' | 'ffmpeg'): Promise<ToolsStatusSnapshot> {
+export function removeOptionalTool(tool: 'yt-dlp' | 'ffmpeg' | 'quickjs'): Promise<ToolsStatusSnapshot> {
   return invoke<ToolsStatusSnapshot>('remove_optional_tool', { tool });
 }
 

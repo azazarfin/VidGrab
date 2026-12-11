@@ -2,9 +2,11 @@
 
 use crate::auth::{AuthContext, AuthCreateParams, AuthError, CredentialStore, validate_http_url};
 use crate::components::MediaTools;
+use crate::dash::is_dash_url;
 use crate::db::{Database, DbError, SCHEMA_VERSION};
-use crate::downloader::{build_http_client, execute_download, probe_media};
+use crate::downloader::{build_http_client, execute_download, is_extractor_site, is_hls_url, probe_media};
 use crate::playlist::{expand_playlist_url, parse_playlist_selection};
+use crate::tool_manager;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -88,6 +90,29 @@ fn check_dir_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn auto_tools_allowed_for_url(url: &str) -> bool {
+    if std::env::var_os("VIDGRAB_DISABLE_AUTO_TOOLS").is_some_and(|v| v == "1") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || host.ends_with(".invalid")
+        || host.ends_with(".test")
+        || host.ends_with(".local")
+        || host.ends_with(".localhost")
+    {
+        return false;
+    }
+    true
 }
 
 impl ControlCore {
@@ -189,6 +214,42 @@ impl ControlCore {
         });
     }
 
+    async fn ensure_tools_for_request(
+        &self,
+        url: &str,
+        needs_extractor: bool,
+        needs_ffmpeg: bool,
+    ) -> MediaTools {
+        let mut active = self.current_tools();
+        if active.ytdlp.is_none() || active.ffmpeg.is_none() || active.js_runtime.is_none() {
+            active = self.refresh_tools();
+        }
+        if !auto_tools_allowed_for_url(url) {
+            return active;
+        }
+        let mut changed = false;
+        if needs_extractor && active.ytdlp.is_none() {
+            if let Ok(true) = tool_manager::ensure_tool_installed(&self.data_dir, &self.tool_dirs, "yt-dlp").await {
+                changed = true;
+            }
+        }
+        if needs_extractor && active.js_runtime.is_none() {
+            if let Ok(true) = tool_manager::ensure_tool_installed(&self.data_dir, &self.tool_dirs, "quickjs").await {
+                changed = true;
+            }
+        }
+        if needs_ffmpeg && active.ffmpeg.is_none() {
+            if let Ok(true) = tool_manager::ensure_tool_installed(&self.data_dir, &self.tool_dirs, "ffmpeg").await {
+                changed = true;
+            }
+        }
+        if changed {
+            active = self.refresh_tools();
+            self.emit_change("status");
+        }
+        active
+    }
+
     async fn run_job(&self, job: crate::db::JobRecord) {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
@@ -245,10 +306,14 @@ impl ControlCore {
             .clone()
             .unwrap_or_else(|| settings.default_format.clone());
 
-        let mut active_tools = self.current_tools();
-        if active_tools.ytdlp.is_none() || active_tools.ffmpeg.is_none() {
-            active_tools = self.refresh_tools();
-        }
+        let extractor = is_extractor_site(&job.url);
+        let needs_ffmpeg = audio_only
+            || extractor
+            || is_hls_url(&job.url, None)
+            || is_dash_url(&job.url, None);
+        let active_tools = self
+            .ensure_tools_for_request(&job.url, extractor, needs_ffmpeg)
+            .await;
 
         // Playlist parent expansion: resolve finite child entries and enqueue them atomically.
         if job.job_kind == "playlist" {
@@ -661,11 +726,21 @@ impl ControlCore {
                 };
                 let format_limit = params.get("format_limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 100) as usize;
                 let entry_limit = params.get("entry_limit").and_then(Value::as_u64).unwrap_or(25).clamp(1, 128) as usize;
-                let mut active_tools = self.current_tools();
-                if active_tools.ytdlp.is_none() {
-                    active_tools = self.refresh_tools();
-                }
-                match probe_media(&self.client, url, auth.as_ref(), &active_tools, &self.temp_dir, format_limit, entry_limit).await {
+                let extractor = is_extractor_site(url);
+                let mut active_tools = self.ensure_tools_for_request(url, extractor, false).await;
+                let first_try = probe_media(&self.client, url, auth.as_ref(), &active_tools, &self.temp_dir, format_limit, entry_limit).await;
+                let final_res = match first_try {
+                    Err(ref e) if e.code == "UNSUPPORTED_MEDIA" && active_tools.ytdlp.is_none() && auto_tools_allowed_for_url(url) => {
+                        active_tools = self.ensure_tools_for_request(url, true, false).await;
+                        if active_tools.ytdlp.is_some() {
+                            probe_media(&self.client, url, auth.as_ref(), &active_tools, &self.temp_dir, format_limit, entry_limit).await
+                        } else {
+                            first_try
+                        }
+                    }
+                    other => other,
+                };
+                match final_res {
                     Ok(res) => ok_response(request_id, res),
                     Err(e) => err_response(Some(request_id), e.code, &e.message, "upstream", json!({})),
                 }

@@ -106,11 +106,13 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage Pure-Rust engine & native host
+      - name: Stage Pure-Rust engine, QuickJS-ng & native host
         run: |
           cargo fetch --locked
+          python3 packaging/fetch_quickjs.py --target x86_64-unknown-linux-gnu --output packaging/out/linux-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
+            --quickjs packaging/out/linux-qjs/qjs \
             --output packaging/out/linux-stage \
             --data-dir /tmp/vidgrab-ci-data \
             --download-dir /tmp/vidgrab-ci-downloads
@@ -195,12 +197,14 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage Pure-Rust ARM64 engine & build .deb / .rpm
+      - name: Stage Pure-Rust ARM64 engine, QuickJS-ng & build .deb / .rpm
         run: |
           cargo fetch --locked
+          python3 packaging/fetch_quickjs.py --target aarch64-unknown-linux-gnu --output packaging/out/linux-arm64-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
             --target aarch64-unknown-linux-gnu \
+            --quickjs packaging/out/linux-arm64-qjs/qjs \
             --output packaging/out/linux-arm64-stage \
             --data-dir /tmp/vidgrab-ci-data \
             --download-dir /tmp/vidgrab-ci-downloads
@@ -247,13 +251,15 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage Pure-Rust Windows engine & lightweight NSIS installer
+      - name: Stage Pure-Rust Windows engine, QuickJS-ng & lightweight NSIS installer
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fetch --locked
+          python packaging/fetch_quickjs.py --target x86_64-pc-windows-msvc --output packaging/out/win-qjs
           python packaging/stage_spike.py `
             --engine rust `
+            --quickjs packaging/out/win-qjs/qjs.exe `
             --output packaging/out/win-stage `
             --data-dir C:\Temp\vidgrab-ci-data `
             --download-dir C:\Temp\vidgrab-ci-downloads
@@ -302,9 +308,11 @@ jobs:
       - name: Build & verify macOS Apple Silicon (.app & .dmg)
         run: |
           cargo fetch --locked
+          python3 packaging/fetch_quickjs.py --target aarch64-apple-darwin --output packaging/out/macos-arm64-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
             --target aarch64-apple-darwin \
+            --quickjs packaging/out/macos-arm64-qjs/qjs \
             --output packaging/out/macos-arm64-stage \
             --data-dir /tmp/vidgrab-ci-data-arm64 \
             --download-dir /tmp/vidgrab-ci-downloads-arm64
@@ -327,9 +335,11 @@ jobs:
       - name: Build & verify macOS Intel x86_64 (.app & .dmg)
         run: |
           cargo fetch --locked --target x86_64-apple-darwin
+          python3 packaging/fetch_quickjs.py --target x86_64-apple-darwin --output packaging/out/macos-x64-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
             --target x86_64-apple-darwin \
+            --quickjs packaging/out/macos-x64-qjs/qjs \
             --output packaging/out/macos-x64-stage \
             --data-dir /tmp/vidgrab-ci-data-x64 \
             --download-dir /tmp/vidgrab-ci-downloads-x64

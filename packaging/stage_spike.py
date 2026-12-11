@@ -34,7 +34,13 @@ def default_target() -> str:
     return "x86_64-unknown-linux-gnu"
 
 
-def _stage_rust_engine(output: Path, release_dir: Path, suffix: str, components_dir: Path | None) -> dict:
+def _stage_rust_engine(
+    output: Path,
+    release_dir: Path,
+    suffix: str,
+    components_dir: Path | None,
+    quickjs_path: Path | None = None,
+) -> dict:
     engine_dir = output / "engine"
     tools_dir = engine_dir / "_internal" / "tools"
     notices_dir = engine_dir / "_internal" / "notices"
@@ -51,14 +57,23 @@ def _stage_rust_engine(output: Path, release_dir: Path, suffix: str, components_
                 shutil.copy2(entry, tools_dir / entry.name)
                 if entry.name not in ("manifest.json", "GPLv3.ffmpeg.txt"):
                     bundled_tools.append(entry.name)
-        if not (tools_dir / "manifest.json").is_file():
-            (tools_dir / "manifest.json").write_text(
-                json.dumps({"schema": 1, "engine": "rust", "mode": "bundled", "bundled_tools": bundled_tools}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-    else:
+
+    if quickjs_path is not None:
+        qjs_src = quickjs_path.resolve(strict=True)
+        if qjs_src.is_symlink() or not qjs_src.is_file():
+            raise ValueError(f"QuickJS-ng binary must be a regular file: {qjs_src}")
+        qjs_name = "qjs" + suffix
+        qjs_dst = tools_dir / qjs_name
+        shutil.copy2(qjs_src, qjs_dst)
+        if not suffix:
+            qjs_dst.chmod(0o755)
+        if qjs_name not in bundled_tools:
+            bundled_tools.append(qjs_name)
+
+    mode = "bundled" if components_dir is not None else "on-demand"
+    if not (tools_dir / "manifest.json").is_file() or quickjs_path is not None:
         (tools_dir / "manifest.json").write_text(
-            json.dumps({"schema": 1, "engine": "rust", "mode": "on-demand", "bundled_tools": []}, indent=2) + "\n",
+            json.dumps({"schema": 1, "engine": "rust", "mode": mode, "bundled_tools": bundled_tools}, indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -86,6 +101,8 @@ def main():
                         help="Engine implementation to stage (default: pure-Rust vidgrab-engine)")
     parser.add_argument("--components", type=Path,
                         help="Optional verified component directory (required only for --engine python)")
+    parser.add_argument("--quickjs", type=Path,
+                        help="Optional SHA-256-verified QuickJS-ng (qjs/qjs.exe) binary to bundle into engine/_internal/tools/")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--download-dir", type=Path, required=True)
@@ -126,7 +143,7 @@ def main():
     release_dir = (cargo_target / target / "release") if cross_compile else (cargo_target / "release")
 
     if arguments.engine == "rust":
-        engine_meta = _stage_rust_engine(output, release_dir, suffix, arguments.components)
+        engine_meta = _stage_rust_engine(output, release_dir, suffix, arguments.components, arguments.quickjs)
     else:
         with tempfile.TemporaryDirectory(prefix="vidgrab-freeze-") as scratch:
             subprocess.run([

@@ -914,16 +914,33 @@ async fn install_optional_tool(
 ) -> Result<Value, String> {
     let config = state.config.clone();
     let data_dir = config.data_dir.clone();
-    let targets: Vec<&str> = match tool.as_str() {
-        "yt-dlp" => vec!["yt-dlp"],
-        "ffmpeg" => vec!["ffmpeg"],
-        "all" => vec!["yt-dlp", "ffmpeg"],
+    let targets: Vec<String> = match tool.as_str() {
+        "yt-dlp" => vec!["yt-dlp".to_owned()],
+        "ffmpeg" => vec!["ffmpeg".to_owned()],
+        "quickjs" => vec!["quickjs".to_owned()],
+        "all" => {
+            let snap = vidgrab_supervisor::tool_manager::inspect_tools(
+                &data_dir,
+                &bundled_tool_dirs(&config),
+            );
+            let missing: Vec<String> = snap
+                .tools
+                .into_iter()
+                .filter(|t| !t.installed && t.supported_on_platform)
+                .map(|t| t.id)
+                .collect();
+            if missing.is_empty() {
+                vec!["yt-dlp".to_owned(), "ffmpeg".to_owned()]
+            } else {
+                missing
+            }
+        }
         _ => return Err(format!("Unsupported optional tool '{tool}'")),
     };
 
     for target in targets {
         let app_handle = app.clone();
-        match target {
+        match target.as_str() {
             "yt-dlp" => {
                 vidgrab_supervisor::tool_manager::install_ytdlp(&data_dir, move |event| {
                     let _ = app_handle.emit("vidgrab://tool-install-progress", &event);
@@ -932,6 +949,12 @@ async fn install_optional_tool(
             }
             "ffmpeg" => {
                 vidgrab_supervisor::tool_manager::install_ffmpeg(&data_dir, move |event| {
+                    let _ = app_handle.emit("vidgrab://tool-install-progress", &event);
+                })
+                .await?;
+            }
+            "quickjs" => {
+                vidgrab_supervisor::tool_manager::install_quickjs(&data_dir, move |event| {
                     let _ = app_handle.emit("vidgrab://tool-install-progress", &event);
                 })
                 .await?;

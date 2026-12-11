@@ -248,6 +248,28 @@ class ComponentPackagingTests(OfflineTestCase):
         for icon in mac_cfg["bundle"]["icon"]:
             self.assertTrue((repo / "desktop" / "src-tauri" / icon).is_file(), f"Missing macOS icon {icon}")
 
+    def test_fetch_quickjs_verifies_checksum_offline_and_rejects_corrupted_cache(self):
+        path = Path(__file__).resolve().parents[1] / "packaging" / "fetch_quickjs.py"
+        spec = importlib.util.spec_from_file_location("vidgrab_fetch_quickjs", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(
+            set(mod.PINNED_ASSETS.keys()),
+            {
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-pc-windows-msvc",
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+            },
+        )
+        cache = self.root / "qjs-cache"
+        cache.mkdir()
+        (cache / "qjs-linux-x86_64").write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            mod.fetch_verified_quickjs("x86_64-unknown-linux-gnu", self.root / "out", cache_dir=cache, offline=True)
+
 
 if __name__ == "__main__":
     import unittest

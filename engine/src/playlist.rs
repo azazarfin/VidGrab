@@ -246,6 +246,7 @@ pub fn parse_m3u_playlist(base_url: &str, text: &str) -> Option<ExpandedPlaylist
 
 async fn expand_with_ytdlp(
     ytdlp: &Path,
+    tools: &MediaTools,
     url: &str,
     auth: Option<&AuthContext>,
     temp_dir: &Path,
@@ -280,6 +281,7 @@ async fn expand_with_ytdlp(
         "--socket-timeout",
         "15",
     ]);
+    tools.apply_ytdlp_runtime_env(&mut cmd);
     if let Some(ctx) = auth {
         if let Some(ref ua) = ctx.user_agent {
             cmd.args(["--user-agent", ua]);
@@ -386,7 +388,7 @@ pub async fn expand_playlist_url(
                 "Site playlists require yt-dlp; install yt-dlp from Diagnostics → Optional media tools",
             ));
         };
-        let mut expanded = expand_with_ytdlp(ytdlp, url, auth, temp_dir, cancelled).await?;
+        let mut expanded = expand_with_ytdlp(ytdlp, tools, url, auth, temp_dir, cancelled).await?;
         expanded.entries = apply_selection(expanded.entries, selected.as_deref())?;
         return Ok(expanded);
     }
@@ -427,7 +429,7 @@ pub async fn expand_playlist_url(
     }
 
     if let Some(ref ytdlp) = tools.ytdlp {
-        let mut expanded = expand_with_ytdlp(ytdlp, url, auth, temp_dir, cancelled).await?;
+        let mut expanded = expand_with_ytdlp(ytdlp, tools, url, auth, temp_dir, cancelled).await?;
         expanded.entries = apply_selection(expanded.entries, selected.as_deref())?;
         return Ok(expanded);
     }

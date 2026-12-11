@@ -186,7 +186,7 @@ def build_engine_tar_bundle(engine_dir: Path, out_archive: Path, *, compress: bo
             info.gid = 0
             info.uname = ""
             info.gname = ""
-            executable = (path.stat().st_mode & 0o111) != 0 or path.name in ("vidgrab-engine", "ffmpeg", "ffprobe", "deno")
+            executable = (path.stat().st_mode & 0o111) != 0 or path.name in ("vidgrab-engine", "ffmpeg", "ffprobe", "deno", "qjs")
             info.mode = 0o755 if executable else 0o644
             tf.addfile(info, io.BytesIO(data))
 
@@ -210,7 +210,7 @@ def build_engine_zip_bundle(engine_dir: Path, out_archive: Path) -> tuple[str, i
             info = zipfile.ZipInfo(rel.as_posix(), date_time=fixed_date_time)
             executable = (path.stat().st_mode & 0o111) != 0 or path.name in (
                 "vidgrab-engine", "vidgrab-engine.exe", "ffmpeg", "ffmpeg.exe",
-                "ffprobe", "ffprobe.exe", "deno", "deno.exe",
+                "ffprobe", "ffprobe.exe", "deno", "deno.exe", "qjs", "qjs.exe",
             )
             info.external_attr = (0o100755 if executable else 0o100644) << 16
             zf.writestr(info, path.read_bytes())

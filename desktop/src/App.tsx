@@ -545,7 +545,7 @@ export function App() {
     }
   }
 
-  async function handleInstallTool(tool: 'yt-dlp' | 'ffmpeg' | 'all') {
+  async function handleInstallTool(tool: 'yt-dlp' | 'ffmpeg' | 'quickjs' | 'all') {
     setToolBusy(tool);
     setToolProgress({
       tool,
@@ -562,7 +562,7 @@ export function App() {
       await refreshDiagnostics();
       setAnnouncement(
         tool === 'all'
-          ? 'Verified yt-dlp and FFmpeg installed and ready.'
+          ? 'Verified media tools installed and ready.'
           : `Verified ${tool} installed and ready.`,
       );
     } catch (reason) {
@@ -573,7 +573,7 @@ export function App() {
     }
   }
 
-  async function handleRemoveTool(tool: 'yt-dlp' | 'ffmpeg') {
+  async function handleRemoveTool(tool: 'yt-dlp' | 'ffmpeg' | 'quickjs') {
     setToolBusy(tool);
     setActionError('');
     setAnnouncement('');

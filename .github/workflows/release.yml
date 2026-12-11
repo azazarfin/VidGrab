@@ -114,8 +114,10 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
           mkdir -p release-linux
+          python3 packaging/fetch_quickjs.py --target x86_64-unknown-linux-gnu --output packaging/out/linux-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
+            --quickjs packaging/out/linux-qjs/qjs \
             --output packaging/out/linux-stage \
             --data-dir /tmp/vidgrab-rel-data \
             --download-dir /tmp/vidgrab-rel-downloads
@@ -224,9 +226,11 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
           mkdir -p release-linux-arm64
+          python3 packaging/fetch_quickjs.py --target aarch64-unknown-linux-gnu --output packaging/out/linux-arm64-qjs
           python3 packaging/stage_spike.py \
             --engine rust \
             --target aarch64-unknown-linux-gnu \
+            --quickjs packaging/out/linux-arm64-qjs/qjs \
             --output packaging/out/linux-arm64-stage \
             --data-dir /tmp/vidgrab-rel-data \
             --download-dir /tmp/vidgrab-rel-downloads
@@ -308,8 +312,10 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
           New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+          python packaging/fetch_quickjs.py --target x86_64-pc-windows-msvc --output packaging/out/win-qjs
           python packaging/stage_spike.py `
             --engine rust `
+            --quickjs packaging/out/win-qjs/qjs.exe `
             --output packaging/out/win-stage `
             --data-dir C:\Temp\vidgrab-rel-data `
             --download-dir C:\Temp\vidgrab-rel-downloads
@@ -394,9 +400,11 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
           mkdir -p "release-${{ matrix.platform }}"
+          python3 packaging/fetch_quickjs.py --target "${{ matrix.rust_target }}" --output "packaging/out/${{ matrix.platform }}-qjs"
           python3 packaging/stage_spike.py \
             --engine rust \
             --target "${{ matrix.rust_target }}" \
+            --quickjs "packaging/out/${{ matrix.platform }}-qjs/qjs" \
             --output "packaging/out/${{ matrix.platform }}-stage" \
             --data-dir "/tmp/vidgrab-rel-data-${{ matrix.platform }}" \
             --download-dir "/tmp/vidgrab-rel-downloads-${{ matrix.platform }}"

@@ -165,7 +165,7 @@ pub async fn probe_media(
 ) -> Result<Value, DownloadError> {
     if is_extractor_site(url) {
         if let Some(ref ytdlp) = tools.ytdlp {
-            return probe_with_ytdlp(ytdlp, url, auth, temp_dir, format_limit, entry_limit).await;
+            return probe_with_ytdlp(ytdlp, tools, url, auth, temp_dir, format_limit, entry_limit).await;
         }
     }
 
@@ -197,7 +197,7 @@ pub async fn probe_media(
         }
         if status >= 400 {
             if let Some(ref ytdlp) = tools.ytdlp {
-                return probe_with_ytdlp(ytdlp, url, auth, temp_dir, format_limit, entry_limit).await;
+                return probe_with_ytdlp(ytdlp, tools, url, auth, temp_dir, format_limit, entry_limit).await;
             }
             return Err(DownloadError::permanent("HTTP_ERROR", format!("Media server returned HTTP {status}")));
         }
@@ -444,7 +444,7 @@ pub async fn probe_media(
 
     // Fallback to yt-dlp for HTML pages / complex extractors.
     if let Some(ref ytdlp) = tools.ytdlp {
-        return probe_with_ytdlp(ytdlp, url, auth, temp_dir, format_limit, entry_limit).await;
+        return probe_with_ytdlp(ytdlp, tools, url, auth, temp_dir, format_limit, entry_limit).await;
     }
 
     Err(DownloadError::permanent(
@@ -488,6 +488,7 @@ async fn write_temp_cookie_file(auth: Option<&AuthContext>, temp_dir: &Path) -> 
 
 async fn probe_with_ytdlp(
     ytdlp: &Path,
+    tools: &MediaTools,
     url: &str,
     auth: Option<&AuthContext>,
     temp_dir: &Path,
@@ -504,6 +505,7 @@ async fn probe_with_ytdlp(
         "--socket-timeout",
         "15",
     ]);
+    tools.apply_ytdlp_runtime_env(&mut cmd);
     attach_ytdlp_auth(&mut cmd, auth, cookie_file.as_deref());
     cmd.arg(url);
 
@@ -938,7 +940,7 @@ pub async fn download_direct_http(
 #[allow(clippy::too_many_arguments)]
 async fn download_with_ytdlp(
     ytdlp: &Path,
-    ffmpeg: Option<&Path>,
+    tools: &MediaTools,
     url: &str,
     format_id: &str,
     audio_only: bool,
@@ -977,9 +979,7 @@ async fn download_with_ytdlp(
     if settings.speed_limit > 0 {
         cmd.args(["--limit-rate", &settings.speed_limit.to_string()]);
     }
-    if let Some(ff) = ffmpeg.and_then(|p| p.parent()) {
-        cmd.arg("--ffmpeg-location").arg(ff);
-    }
+    tools.apply_ytdlp_runtime_env(&mut cmd);
     if audio_only {
         cmd.args(["-x", "--audio-format", audio_format, "-f", "bestaudio/best"]);
     } else if !format_id.is_empty() && format_id != "direct" {
@@ -1133,7 +1133,7 @@ pub async fn execute_download(
         };
         return download_with_ytdlp(
             ytdlp,
-            tools.ffmpeg.as_deref(),
+            tools,
             url,
             format_id,
             audio_only,
@@ -1270,7 +1270,7 @@ pub async fn execute_download(
         if let Some(ref ytdlp) = tools.ytdlp {
             return download_with_ytdlp(
                 ytdlp,
-                tools.ffmpeg.as_deref(),
+                tools,
                 url,
                 format_id,
                 audio_only,

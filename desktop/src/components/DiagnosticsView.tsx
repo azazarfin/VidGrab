@@ -11,19 +11,20 @@ interface Props {
   onRefresh: () => Promise<void>;
   onRestartEngine: () => Promise<void>;
   onExportDiagnostics: () => Promise<void>;
-  onInstallTool: (tool: 'yt-dlp' | 'ffmpeg' | 'all') => Promise<void>;
-  onRemoveTool: (tool: 'yt-dlp' | 'ffmpeg') => Promise<void>;
+  onInstallTool: (tool: 'yt-dlp' | 'ffmpeg' | 'quickjs' | 'all') => Promise<void>;
+  onRemoveTool: (tool: 'yt-dlp' | 'ffmpeg' | 'quickjs') => Promise<void>;
 }
 
 function fallbackToolsFromReport(report: FullDiagnosticsReport | null): ManagedToolInfo[] {
   const checks = report && 'component_checks' in report.engine ? report.engine.component_checks : [];
   const ytdlp = checks.find(c => c.name === 'yt-dlp');
   const ffmpeg = checks.find(c => c.name === 'ffmpeg');
+  const jsrt = checks.find(c => c.name === 'js-runtime' || c.name === 'deno');
   return [
     {
       id: 'yt-dlp',
       name: 'yt-dlp',
-      description: 'Unlocks YouTube and 1,800+ video sites (direct & HLS streams already run natively in Rust)',
+      description: 'Unlocks YouTube and 1,800+ video sites (direct, HLS & DASH streams already run natively in Rust; auto-installs on first use)',
       installed: Boolean(ytdlp?.available),
       managed: false,
       source: ytdlp?.available ? 'system' : 'missing',
@@ -36,7 +37,7 @@ function fallbackToolsFromReport(report: FullDiagnosticsReport | null): ManagedT
     {
       id: 'ffmpeg',
       name: 'FFmpeg & ffprobe',
-      description: 'Unlocks MP4/MKV container remuxing, separate audio+video merging, and MP3/AAC extraction',
+      description: 'Unlocks MP4/MKV container remuxing, separate audio+video merging, and MP3/AAC extraction (auto-installs when needed)',
       installed: Boolean(ffmpeg?.available),
       managed: false,
       source: ffmpeg?.available ? 'system' : 'missing',
@@ -46,11 +47,24 @@ function fallbackToolsFromReport(report: FullDiagnosticsReport | null): ManagedT
       license: 'GPL-3.0',
       supported_on_platform: true,
     },
+    {
+      id: 'quickjs',
+      name: 'QuickJS-ng (JS engine)',
+      description: 'Tiny built-in JavaScript engine used by yt-dlp to solve YouTube player challenges (no Deno or Node.js required)',
+      installed: Boolean(jsrt?.available),
+      managed: false,
+      source: jsrt?.available ? 'bundled' : 'missing',
+      version: jsrt?.version ?? null,
+      path: null,
+      download_size_hint: '~2 MB',
+      license: 'MIT',
+      supported_on_platform: true,
+    },
   ];
 }
 
 function sourceBadgeLabel(tool: ManagedToolInfo): string {
-  if (!tool.installed) return 'Not installed';
+  if (!tool.installed) return 'On-demand';
   if (tool.source === 'managed') return 'Managed';
   if (tool.source === 'bundled') return 'Bundled';
   return 'System PATH';
@@ -195,9 +209,9 @@ export function DiagnosticsView({
       <section className="card optional-tools-card" aria-labelledby="optional-tools-heading">
         <div className="card-header">
           <div>
-            <h3 id="optional-tools-heading">Optional media tools (on-demand)</h3>
+            <h3 id="optional-tools-heading">Optional media tools (auto-managed)</h3>
             <p className="helper">
-              Direct HTTP and HLS streams run natively in Rust. Download SHA-256-verified sidecars into VidGrab&apos;s local tool folder whenever you want YouTube extraction or remuxing.
+              Direct HTTP, HLS &amp; DASH run natively in Rust, and QuickJS-ng is built in. Missing tools auto-download with SHA-256 verification the first time a site needs them, or you can pre-install them here.
             </p>
           </div>
           {missingSupportedCount > 0 && (
@@ -237,7 +251,8 @@ export function DiagnosticsView({
           {managedTools.map(tool => {
             const isWorking = toolBusy === tool.id || toolBusy === 'all';
             const canAct = tool.supported_on_platform && !busy && !toolBusy;
-            const toolId = tool.id === 'yt-dlp' ? 'yt-dlp' : 'ffmpeg';
+            const toolId: 'yt-dlp' | 'ffmpeg' | 'quickjs' =
+              tool.id === 'yt-dlp' ? 'yt-dlp' : tool.id === 'quickjs' ? 'quickjs' : 'ffmpeg';
             return (
               <li className="optional-tool-row" key={tool.id}>
                 <div className="tool-row-main">
@@ -293,17 +308,20 @@ export function DiagnosticsView({
         <section className="card" aria-labelledby="components-heading">
           <h3 id="components-heading">Components</h3>
           <ul className="components-list">
-            {engine.component_checks.map(item => (
-              <li className="component-row" key={item.name}>
-                <div>
-                  <strong>{item.name}</strong>
-                  {item.error && <p className="error">{item.error}</p>}
-                </div>
-                <span className={item.available ? 'status-ok' : 'status-warn'}>
-                  {item.available ? (item.version || 'Available') : 'Missing'}
-                </span>
-              </li>
-            ))}
+            {engine.component_checks.map(item => {
+              const isOnDemand = !item.available && Boolean(item.error && /^(On-demand|Optional):/i.test(item.error));
+              return (
+                <li className="component-row" key={item.name}>
+                  <div>
+                    <strong>{item.name}</strong>
+                    {item.error && <p className={isOnDemand ? 'helper' : 'error'}>{item.error}</p>}
+                  </div>
+                  <span className={item.available ? 'status-ok' : isOnDemand ? 'tag tag-muted' : 'status-warn'}>
+                    {item.available ? (item.version || 'Available') : isOnDemand ? 'On-demand' : 'Missing'}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
