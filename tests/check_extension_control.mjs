@@ -757,5 +757,37 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(authCall.headers.Authorization, 'Bearer volatile-jwt-secret');
     assert.equal(authCall.headers.Origin, 'https://frame.fixture.invalid');
     assert.equal(authCall.headers.Cookie, undefined);
+
+    // Content scripts cannot read volatile captured headers; own popup page can.
+    const denied = await e.message(
+      { type: 'companion.captured_headers', tab_id: 0, frame_id: 7, url: hlsUrl },
+      { id: e.chrome.runtime.id, tab: { id: 0 }, url: pageUrl },
+    );
+    assert.equal(denied.error.code, 'UNAUTHORIZED');
+    const popupSender = { id: e.chrome.runtime.id, url: e.chrome.runtime.getURL('popup/popup.html') };
+    const inspected = await e.message(
+      { type: 'companion.captured_headers', tab_id: 0, frame_id: 7, url: hlsUrl },
+      popupSender,
+    );
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.data.headers.Authorization, 'Bearer volatile-jwt-secret');
+
+    // Popup edited Bearer token & allowed CDN hosts override volatile auth without touching storage.
+    const edited = await e.message({
+      type: 'companion.context',
+      url: hlsUrl,
+      candidate_id: candidateId,
+      custom_auth: {
+        headers_edited: true,
+        headers: { Authorization: 'Bearer edited-jwt-token', 'X-API-Key': 'k-123' },
+        allowed_header_hosts: ['*.cdn.fixture.invalid'],
+      },
+    }, popupSender);
+    assert.equal(edited.ok, true);
+    const editedAuth = e.calls.filter(item => item.params?.operation === 'auth.create').at(-1).params.params;
+    assert.equal(editedAuth.headers.Authorization, 'Bearer edited-jwt-token');
+    assert.equal(editedAuth.headers['X-API-Key'], 'k-123');
+    assert.deepEqual(editedAuth.allowed_header_hosts, ['*.cdn.fixture.invalid']);
+    assert.ok(!JSON.stringify(e.storage).includes('edited-jwt-token'));
   });
 }

@@ -4,6 +4,7 @@ use crate::auth::{AuthContext, AuthCreateParams, AuthError, CredentialStore, val
 use crate::components::MediaTools;
 use crate::db::{Database, DbError, SCHEMA_VERSION};
 use crate::downloader::{build_http_client, execute_download, probe_media};
+use crate::playlist::{expand_playlist_url, parse_playlist_selection};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ pub struct ControlCore {
     pub client: Client,
     pub wakeup: Arc<Notify>,
     pub shutdown: Arc<AtomicBool>,
+    pub on_change: RwLock<Option<Arc<dyn Fn(&'static str) + Send + Sync>>>,
 }
 
 fn ok_response(request_id: &str, data: Value) -> Value {
@@ -119,7 +121,22 @@ impl ControlCore {
             client,
             wakeup: Arc::new(Notify::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
+            on_change: RwLock::new(None),
         }))
+    }
+
+    pub fn set_change_listener(&self, listener: Option<Arc<dyn Fn(&'static str) + Send + Sync>>) {
+        if let Ok(mut guard) = self.on_change.write() {
+            *guard = listener;
+        }
+    }
+
+    pub fn emit_change(&self, topic: &'static str) {
+        if let Ok(guard) = self.on_change.read() {
+            if let Some(cb) = guard.as_ref() {
+                cb(topic);
+            }
+        }
     }
 
     pub fn current_tools(&self) -> MediaTools {
@@ -228,9 +245,122 @@ impl ControlCore {
             .clone()
             .unwrap_or_else(|| settings.default_format.clone());
 
+        let mut active_tools = self.current_tools();
+        if active_tools.ytdlp.is_none() || active_tools.ffmpeg.is_none() {
+            active_tools = self.refresh_tools();
+        }
+
+        // Playlist parent expansion: resolve finite child entries and enqueue them atomically.
+        if job.job_kind == "playlist" {
+            let selection = job
+                .download_options
+                .get("playlist_items")
+                .and_then(Value::as_str);
+            let expand_res = expand_playlist_url(
+                &self.client,
+                &job.url,
+                selection,
+                auth.as_ref(),
+                &active_tools,
+                &self.temp_dir,
+                &cancel_flag,
+            )
+            .await;
+
+            if let Ok(mut map) = self.active_cancels.lock() {
+                map.remove(&job.id);
+            }
+
+            match expand_res {
+                Ok(expanded) => {
+                    let mut child_opts = job.download_options.clone();
+                    if let Some(obj) = child_opts.as_object_mut() {
+                        obj.insert("is_playlist".into(), json!(false));
+                        obj.remove("playlist_items");
+                    }
+                    let title_override = job
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .or(expanded.title.as_deref());
+                    match self.db.expand_playlist_children(
+                        &job.id,
+                        title_override,
+                        &expanded.entries,
+                        job.format_selected.as_deref(),
+                        job.priority,
+                        auth.is_some(),
+                        &child_opts,
+                    ) {
+                        Ok(children) => {
+                            if let Some(ref parent_auth) = auth {
+                                if let Ok(mut map) = self.job_auth.lock() {
+                                    for (child_id, child_url) in &children {
+                                        let mut child_ctx = parent_auth.clone();
+                                        child_ctx.scope_url = child_url.clone();
+                                        child_ctx.job_id = Some(child_id.clone());
+                                        map.insert(child_id.clone(), child_ctx);
+                                    }
+                                    map.remove(&job.id);
+                                }
+                            }
+                            self.emit_change("downloads");
+                            self.wakeup.notify_one();
+                        }
+                        Err(err) => {
+                            self.db.finish_job(
+                                &job.id,
+                                "failed",
+                                None,
+                                None,
+                                None,
+                                Some(err.code),
+                                Some(&err.message),
+                            );
+                            self.emit_change("downloads");
+                        }
+                    }
+                }
+                Err(err) if err.cancelled => {
+                    if let Ok(Some(cur)) = self.db.get_job(&job.id) {
+                        if cur.status != "cancelled" {
+                            self.db.finish_job(&job.id, "cancelled", None, None, None, None, None);
+                            self.emit_change("downloads");
+                        }
+                    }
+                }
+                Err(err) if err.code == "AUTH_REQUIRED" => {
+                    self.db.finish_job(
+                        &job.id,
+                        "waiting_for_auth",
+                        None,
+                        None,
+                        None,
+                        Some("AUTH_REQUIRED"),
+                        Some(&err.message),
+                    );
+                    self.emit_change("downloads");
+                }
+                Err(err) => {
+                    self.db.finish_job(
+                        &job.id,
+                        "failed",
+                        None,
+                        None,
+                        None,
+                        Some(err.code),
+                        Some(&err.message),
+                    );
+                    self.emit_change("downloads");
+                }
+            }
+            return;
+        }
+
         let db_for_cb = Arc::clone(&self.db);
         let job_id_for_cb = job.id.clone();
         let last_db_write = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let change_cb = self.on_change.read().ok().and_then(|g| g.clone());
         let progress_cb = Arc::new(move |update: crate::downloader::ProgressUpdate| {
             let should_write = last_db_write
                 .lock()
@@ -253,13 +383,11 @@ impl ControlCore {
                     update.file_size,
                     update.title.as_deref(),
                 );
+                if let Some(ref cb) = change_cb {
+                    cb("downloads");
+                }
             }
         });
-
-        let mut active_tools = self.current_tools();
-        if active_tools.ytdlp.is_none() || active_tools.ffmpeg.is_none() {
-            active_tools = self.refresh_tools();
-        }
 
         let result = execute_download(
             &self.client,
@@ -328,6 +456,7 @@ impl ControlCore {
                 );
             }
         }
+        self.emit_change("downloads");
     }
 
     pub fn cancel_active_worker(&self, job_id: &str) {
@@ -399,7 +528,9 @@ impl ControlCore {
                         "downloads.history_delete",
                         "diagnostics.summary",
                         "settings.transliterate_bangla",
-                        "engine.rust"
+                        "engine.rust",
+                        "engine.rust.dash",
+                        "engine.rust.playlists"
                     ],
                     "component_versions": self.current_tools().versions,
                 }),
@@ -421,7 +552,10 @@ impl ControlCore {
                     return err_response(Some(request_id), "BAD_REQUEST", "patch object is required", "local", json!({}));
                 };
                 match self.db.patch_settings(expected_rev, patch, key) {
-                    Ok(snap) => ok_response(request_id, serde_json::to_value(snap).unwrap_or_default()),
+                    Ok(snap) => {
+                        self.emit_change("settings");
+                        ok_response(request_id, serde_json::to_value(snap).unwrap_or_default())
+                    }
                     Err(e) => err_response(Some(request_id), e.code, &e.message, "engine", e.details),
                 }
             }
@@ -452,7 +586,10 @@ impl ControlCore {
                     return err_response(Some(request_id), "BAD_REQUEST", "idempotency_key is required", "local", json!({}));
                 };
                 match self.db.clear_history(key) {
-                    Ok(res) => ok_response(request_id, res),
+                    Ok(res) => {
+                        self.emit_change("downloads");
+                        ok_response(request_id, res)
+                    }
                     Err(e) => err_response(Some(request_id), e.code, &e.message, "engine", e.details),
                 }
             }
@@ -578,7 +715,14 @@ impl ControlCore {
                     obj.insert("audio_only".into(), json!(audio_only));
                     obj.insert("audio_format".into(), json!(audio_format));
                 }
-                let is_playlist = opts.get("is_playlist").and_then(Value::as_bool).unwrap_or(false);
+                let playlist_items = opts.get("playlist_items").and_then(Value::as_str);
+                let is_playlist = opts.get("is_playlist").and_then(Value::as_bool).unwrap_or(false)
+                    || playlist_items.is_some();
+                if is_playlist {
+                    if let Err(err) = parse_playlist_selection(playlist_items) {
+                        return err_response(Some(request_id), err.code, &err.message, "local", json!({}));
+                    }
+                }
                 let job_kind = if is_playlist { "playlist" } else { "media" };
 
                 match self.db.enqueue(
@@ -601,6 +745,7 @@ impl ControlCore {
                                     map.insert(job_id.clone(), ctx);
                                 }
                             }
+                            self.emit_change("downloads");
                             self.wakeup.notify_one();
                         }
                         ok_response(request_id, json!({ "job_id": job_id }))
@@ -652,10 +797,16 @@ impl ControlCore {
 
                 if matches!(action, "cancel" | "pause") {
                     self.cancel_active_worker(job_id);
+                    if action == "cancel" {
+                        for cid in self.db.unfinished_child_ids(job_id) {
+                            self.cancel_active_worker(&cid);
+                        }
+                    }
                 }
 
                 match self.db.apply_action(key, job_id, expected_rev, action, priority, scheduled_at) {
                     Ok(res) => {
+                        self.emit_change("downloads");
                         if matches!(action, "resume" | "retry" | "authenticate" | "set_schedule" | "set_priority") {
                             self.wakeup.notify_one();
                         }

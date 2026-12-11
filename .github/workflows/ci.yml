@@ -158,6 +158,66 @@ jobs:
           path: target/release/bundle/rpm/*.rpm
           retention-days: 7
 
+  linux-arm64-package-check:
+    name: Linux ARM64 .deb & .rpm Verification (Ubuntu 24.04 ARM64)
+    runs-on: ubuntu-24.04-arm
+    needs: protocol-and-unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux ARM64 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf \
+            file desktop-file-utils binutils dpkg-dev rpm cpio
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js & Rust
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests natively on Linux ARM64
+        run: cargo test --locked -p vidgrab-engine -p vidgrab-supervisor -p vidgrab-native-host
+
+      - name: Build desktop frontend
+        run: |
+          npm --prefix desktop ci --ignore-scripts
+          npm --prefix desktop run build
+
+      - name: Stage Pure-Rust ARM64 engine & build .deb / .rpm
+        run: |
+          cargo fetch --locked
+          python3 packaging/stage_spike.py \
+            --engine rust \
+            --target aarch64-unknown-linux-gnu \
+            --output packaging/out/linux-arm64-stage \
+            --data-dir /tmp/vidgrab-ci-data \
+            --download-dir /tmp/vidgrab-ci-downloads
+          python3 packaging/prepare_desktop.py \
+            --bundle packaging/out/linux-arm64-stage \
+            --target aarch64-unknown-linux-gnu
+          npx --prefix desktop tauri build --no-sign --config "$PWD/packaging/ubuntu24.bundle.json" --bundles deb,rpm
+
+      - name: Run ARM64 ABI and package extraction checks
+        run: |
+          DEB_PATH=$(find target/release/bundle/deb -name "*.deb" | head -n 1)
+          RPM_PATH=$(find target/release/bundle/rpm -name "*.rpm" | head -n 1)
+          ls -lh "$DEB_PATH" "$RPM_PATH"
+          python3 packaging/check_abi.py --tree packaging/out/linux-arm64-stage --max-glibc 2.39
+          python3 tests/check_linux_package.py --deb "$DEB_PATH"
+          python3 tests/check_rpm_package.py --rpm "$RPM_PATH" --arch aarch64 --max-glibc 2.39
+
   windows-package-check:
     name: Windows x64 NSIS & Native Host Verification
     runs-on: windows-2022
@@ -187,7 +247,7 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage Pure-Rust Windows engine & NSIS installer
+      - name: Stage Pure-Rust Windows engine & lightweight NSIS installer
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -202,3 +262,87 @@ jobs:
             --target x86_64-pc-windows-msvc
           $winBundleConfig = (Resolve-Path "packaging/windows.bundle.json").Path
           npx --prefix desktop tauri build --no-sign --config "$winBundleConfig" --bundles nsis
+          $nsis = Get-ChildItem -Path target/release/bundle/nsis -Filter "*.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "Missing Windows NSIS installer" }
+          $sizeMb = [math]::Round($nsis.Length / 1MB, 2)
+          Write-Host "Built lightweight NSIS installer: $($nsis.Name) ($sizeMb MiB)"
+          if ($nsis.Length -gt 50MB) { throw "NSIS installer unexpectedly exceeded 50 MiB ($sizeMb MiB)" }
+
+  macos-package-check:
+    name: macOS Apple Silicon & Intel Verification (macOS 14)
+    runs-on: macos-14
+    needs: protocol-and-unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js & Rust
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run Rust tests natively on macOS Apple Silicon
+        run: cargo test --locked -p vidgrab-engine -p vidgrab-supervisor -p vidgrab-native-host
+
+      - name: Build desktop frontend
+        run: |
+          npm --prefix desktop ci --ignore-scripts
+          npm --prefix desktop run build
+
+      - name: Build & verify macOS Apple Silicon (.app & .dmg)
+        run: |
+          cargo fetch --locked
+          python3 packaging/stage_spike.py \
+            --engine rust \
+            --target aarch64-apple-darwin \
+            --output packaging/out/macos-arm64-stage \
+            --data-dir /tmp/vidgrab-ci-data-arm64 \
+            --download-dir /tmp/vidgrab-ci-downloads-arm64
+          python3 packaging/prepare_desktop.py \
+            --bundle packaging/out/macos-arm64-stage \
+            --target aarch64-apple-darwin
+          npx --prefix desktop tauri build --no-sign --config "$PWD/packaging/macos.bundle.json" --bundles app,dmg
+          APP_BIN="target/release/bundle/macos/VidGrab.app/Contents/MacOS/vidgrab-desktop"
+          ENGINE_BIN="target/release/bundle/macos/VidGrab.app/Contents/Resources/engine/vidgrab-engine"
+          DMG_PATH=$(find target/release/bundle/dmg -name "*.dmg" | head -n 1)
+          test -x "$APP_BIN"
+          test -x "$ENGINE_BIN"
+          test -f "$DMG_PATH"
+          lipo -archs "$APP_BIN" | grep -q arm64
+          lipo -archs "$ENGINE_BIN" | grep -q arm64
+          "$APP_BIN" --check-package
+          PATH="" "$ENGINE_BIN" --self-check
+          ls -lh "$DMG_PATH"
+
+      - name: Build & verify macOS Intel x86_64 (.app & .dmg)
+        run: |
+          cargo fetch --locked --target x86_64-apple-darwin
+          python3 packaging/stage_spike.py \
+            --engine rust \
+            --target x86_64-apple-darwin \
+            --output packaging/out/macos-x64-stage \
+            --data-dir /tmp/vidgrab-ci-data-x64 \
+            --download-dir /tmp/vidgrab-ci-downloads-x64
+          python3 packaging/prepare_desktop.py \
+            --bundle packaging/out/macos-x64-stage \
+            --target x86_64-apple-darwin
+          npx --prefix desktop tauri build --no-sign --target x86_64-apple-darwin --config "$PWD/packaging/macos.bundle.json" --bundles app,dmg
+          APP_BIN="target/x86_64-apple-darwin/release/bundle/macos/VidGrab.app/Contents/MacOS/vidgrab-desktop"
+          ENGINE_BIN="target/x86_64-apple-darwin/release/bundle/macos/VidGrab.app/Contents/Resources/engine/vidgrab-engine"
+          DMG_PATH=$(find target/x86_64-apple-darwin/release/bundle/dmg -name "*.dmg" | head -n 1)
+          test -x "$APP_BIN"
+          test -x "$ENGINE_BIN"
+          test -f "$DMG_PATH"
+          lipo -archs "$APP_BIN" | grep -q x86_64
+          lipo -archs "$ENGINE_BIN" | grep -q x86_64
+          ls -lh "$DMG_PATH"

@@ -89,6 +89,8 @@ export function App() {
   const removalDialog = useRef<HTMLDialogElement>(null);
   const confirmQuitDialog = useRef<HTMLDialogElement>(null);
   const hasActiveRef = useRef(false);
+  const tauriPushActiveRef = useRef(false);
+  const refreshTriggerRef = useRef<(() => void) | null>(null);
 
   function explain(reason: unknown): string {
     const code = (reason as { code?: string })?.code;
@@ -130,28 +132,61 @@ export function App() {
 
   useEffect(() => {
     let disposed = false;
-    let timeout: ReturnType<typeof setTimeout>;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    let queuedAgain = false;
+
     async function refresh() {
-      const [native, versioned] = await Promise.allSettled([
-        getCompanionStatus(),
-        companionSession.sync(),
-      ]);
-      if (!disposed) {
-        if (native.status === 'fulfilled') setSnapshot(native.value);
-        else setSnapshot(current => ({ ...current, state: 'recovering' }));
-        if (versioned.status === 'fulfilled') setControl(versioned.value);
-        else setControl(companionSession.state);
-        setConnectionError(
-          versioned.status === 'rejected'
-            ? explain(versioned.reason)
-            : native.status === 'rejected'
-            ? explain(native.reason)
-            : '',
-        );
-        // Snappy 750ms refresh while active transfers run; calm 2000ms idle cadence.
-        timeout = setTimeout(refresh, hasActiveRef.current ? 750 : 2000);
+      if (inFlight) {
+        queuedAgain = true;
+        return;
+      }
+      inFlight = true;
+      clearTimeout(timeout);
+      try {
+        const [native, versioned] = await Promise.allSettled([
+          getCompanionStatus(),
+          companionSession.sync(),
+        ]);
+        if (!disposed) {
+          if (native.status === 'fulfilled') setSnapshot(native.value);
+          else setSnapshot(current => ({ ...current, state: 'recovering' }));
+          if (versioned.status === 'fulfilled') setControl(versioned.value);
+          else setControl(companionSession.state);
+          setConnectionError(
+            versioned.status === 'rejected'
+              ? explain(versioned.reason)
+              : native.status === 'rejected'
+              ? explain(native.reason)
+              : '',
+          );
+        }
+      } finally {
+        inFlight = false;
+        if (!disposed) {
+          if (queuedAgain) {
+            queuedAgain = false;
+            timeout = setTimeout(refresh, 120);
+          } else {
+            // Once a real Tauri push event has been observed, push events drive instant updates
+            // and this timer drops to a calm 5s reconciliation heartbeat. Before any push event
+            // arrives (or in standalone browser mock tests), keep a 750ms/2s polling cadence.
+            const interval = tauriPushActiveRef.current ? 5000 : (hasActiveRef.current ? 750 : 2000);
+            timeout = setTimeout(refresh, interval);
+          }
+        }
       }
     }
+
+    let pushCoalesce: ReturnType<typeof setTimeout> | undefined;
+    refreshTriggerRef.current = () => {
+      if (disposed) return;
+      clearTimeout(pushCoalesce);
+      pushCoalesce = setTimeout(() => {
+        if (!disposed) void refresh();
+      }, 90);
+    };
+
     void refresh();
     void getDesktopPreferences().then(prefs => {
       if (!disposed) setDesktopPrefs(prefs);
@@ -164,13 +199,16 @@ export function App() {
     }).catch(() => {});
     return () => {
       disposed = true;
+      refreshTriggerRef.current = null;
       clearTimeout(timeout);
+      clearTimeout(pushCoalesce);
     };
   }, []);
 
   useEffect(() => {
     let unlistenQuit: (() => void) | undefined;
     let unlistenTools: (() => void) | undefined;
+    let unlistenEngine: (() => void) | undefined;
     let mounted = true;
     void (async () => {
       try {
@@ -184,14 +222,28 @@ export function App() {
         });
         if (mounted) unlistenTools = stopTools;
         else stopTools();
+        const stopEngine = await listen<{ topic?: string }>('vidgrab://engine-event', () => {
+          if (mounted) {
+            tauriPushActiveRef.current = true;
+            refreshTriggerRef.current?.();
+          }
+        });
+        if (mounted) {
+          unlistenEngine = stopEngine;
+        } else {
+          stopEngine();
+        }
       } catch {
         // Ignore in standalone browser renderer tests where Tauri event plugin isn't mocked.
+        tauriPushActiveRef.current = false;
       }
     })();
     return () => {
       mounted = false;
+      tauriPushActiveRef.current = false;
       if (unlistenQuit) unlistenQuit();
       if (unlistenTools) unlistenTools();
+      if (unlistenEngine) unlistenEngine();
     };
   }, []);
 

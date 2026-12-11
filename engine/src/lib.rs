@@ -6,9 +6,11 @@ pub mod archive;
 pub mod auth;
 pub mod components;
 pub mod control;
+pub mod dash;
 pub mod db;
 pub mod downloader;
 pub mod hls;
+pub mod playlist;
 pub mod sanitizer;
 pub mod tool_manager;
 
@@ -59,6 +61,10 @@ impl RustEngine {
             "engine": "rust",
             "version": env!("CARGO_PKG_VERSION"),
         })
+    }
+
+    pub fn set_change_listener(&self, listener: Option<Arc<dyn Fn(&'static str) + Send + Sync>>) {
+        self.core.set_change_listener(listener);
     }
 
     pub fn shutdown(&self) {
@@ -333,6 +339,245 @@ mod integration_tests {
             !String::from_utf8_lossy(&db_raw).contains("cdn-jwt-token-999"),
             "Bearer token must NEVER enter SQLite!"
         );
+
+        server_handle.abort();
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_engine_downloads_bearer_dash_and_expands_playlists_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("vidgrab-rust-dash-pl-{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let download_dir = dir.join("downloads");
+        std::fs::create_dir_all(&download_dir).unwrap();
+
+        let engine = RustEngine::start(EngineConfig {
+            data_dir: data_dir.clone(),
+            download_dir: download_dir.clone(),
+            extra_tool_dirs: vec![],
+        })
+        .expect("engine starts");
+
+        let secret = "dash-playlist-jwt-777";
+        let (port, server_handle) = engine.runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else { break; };
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let parts: Vec<&str> = first.split_whitespace().collect();
+                        let method = parts.first().copied().unwrap_or("GET");
+                        let path = parts.get(1).copied().unwrap_or("/");
+                        if !req.to_ascii_lowercase().contains(&format!("authorization: bearer {secret}")) {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized")
+                                .await;
+                            return;
+                        }
+                        let (ct, body): (&str, Vec<u8>) = match path {
+                            "/dash/stream.mpd" => (
+                                "application/dash+xml",
+                                br#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.640028">
+      <SegmentTemplate timescale="1000" initialization="init.m4s" media="seg-$Number$.m4s" startNumber="1" duration="4000"/>
+      <Representation id="720p" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+                                    .to_vec(),
+                            ),
+                            "/dash/init.m4s" => ("video/mp4", b"INIT-FTYP-MOOV".to_vec()),
+                            "/dash/seg-1.m4s" => ("video/mp4", b"-DASH-SEG-ONE".to_vec()),
+                            "/dash/seg-2.m4s" => ("video/mp4", b"-DASH-SEG-TWO".to_vec()),
+                            "/pl/course.json" => (
+                                "application/json",
+                                br#"{"title":"Protected Course","entries":[
+                                    {"url":"/pl/ep1.mp4","title":"Episode 1"},
+                                    {"url":"/pl/ep2.mp4","title":"Episode 2"},
+                                    {"url":"/pl/ep3.mp4","title":"Episode 3"}
+                                ]}"#
+                                .to_vec(),
+                            ),
+                            "/pl/ep1.mp4" => ("video/mp4", b"EPISODE-1-BYTES".to_vec()),
+                            "/pl/ep2.mp4" => ("video/mp4", b"EPISODE-2-BYTES".to_vec()),
+                            "/pl/ep3.mp4" => ("video/mp4", b"EPISODE-3-BYTES".to_vec()),
+                            _ => {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                        };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = stream.write_all(&body).await;
+                        }
+                    });
+                }
+            });
+            (port, handle)
+        });
+
+        let caps = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "cap",
+            "operation": "capabilities.get",
+            "params": {}
+        }));
+        let instance_id = caps["data"]["instance_id"].as_str().unwrap().to_owned();
+
+        // 1. Probe & download Bearer-protected DASH .mpd stream.
+        let dash_url = format!("http://127.0.0.1:{port}/dash/stream.mpd");
+        let auth_dash = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "auth-dash",
+            "idempotency_key": "auth-dash-1",
+            "operation": "auth.create",
+            "params": {
+                "instance_id": instance_id,
+                "url": dash_url,
+                "headers": { "Authorization": format!("Bearer {secret}") }
+            }
+        }));
+        assert_eq!(auth_dash["ok"], true);
+        let dash_ref = auth_dash["data"]["reference"].as_str().unwrap();
+
+        let probe_dash = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "probe-dash",
+            "operation": "probes.create",
+            "params": { "url": dash_url, "auth_ref": dash_ref }
+        }));
+        assert_eq!(probe_dash["ok"], true);
+        assert_eq!(probe_dash["data"]["formats"][0]["container"], "dash");
+        assert_eq!(probe_dash["data"]["formats"][0]["resolution"], "1280x720");
+
+        let enq_dash = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "enq-dash",
+            "idempotency_key": "enq-dash-1",
+            "operation": "downloads.enqueue",
+            "params": {
+                "url": dash_url,
+                "title": "Protected DASH",
+                "format_id": "dash-v-720p",
+                "auth_ref": dash_ref
+            }
+        }));
+        assert_eq!(enq_dash["ok"], true);
+        let dash_job_id = enq_dash["data"]["job_id"].as_str().unwrap().to_owned();
+
+        // 2. Probe & expand Bearer-protected native JSON playlist (selecting items 1-2 only).
+        let pl_url = format!("http://127.0.0.1:{port}/pl/course.json");
+        let auth_pl = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "auth-pl",
+            "idempotency_key": "auth-pl-1",
+            "operation": "auth.create",
+            "params": {
+                "instance_id": instance_id,
+                "url": pl_url,
+                "headers": { "Authorization": format!("Bearer {secret}") }
+            }
+        }));
+        assert_eq!(auth_pl["ok"], true);
+        let pl_ref = auth_pl["data"]["reference"].as_str().unwrap();
+
+        let probe_pl = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "probe-pl",
+            "operation": "probes.create",
+            "params": { "url": pl_url, "auth_ref": pl_ref }
+        }));
+        assert_eq!(probe_pl["ok"], true);
+        assert_eq!(probe_pl["data"]["is_playlist"], true);
+        assert_eq!(probe_pl["data"]["entry_count"], 3);
+
+        let enq_pl = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "enq-pl",
+            "idempotency_key": "enq-pl-1",
+            "operation": "downloads.enqueue",
+            "params": {
+                "url": pl_url,
+                "auth_ref": pl_ref,
+                "options": { "is_playlist": true, "playlist_items": "1-2" }
+            }
+        }));
+        assert_eq!(enq_pl["ok"], true);
+        let pl_job_id = enq_pl["data"]["job_id"].as_str().unwrap().to_owned();
+
+        // Wait for DASH + Playlist parent (and its 2 children) to finish.
+        let mut dash_done = None;
+        let mut pl_done = None;
+        for _ in 0..80 {
+            let d = engine.dispatch_v1(&json!({
+                "protocol_version": 1,
+                "request_id": "get-dash",
+                "operation": "downloads.get",
+                "params": { "job_id": dash_job_id }
+            }));
+            if d["data"]["status"] == "complete" {
+                dash_done = Some(d["data"].clone());
+            }
+            let p = engine.dispatch_v1(&json!({
+                "protocol_version": 1,
+                "request_id": "get-pl",
+                "operation": "downloads.get",
+                "params": { "job_id": pl_job_id }
+            }));
+            if p["data"]["status"] == "complete" {
+                pl_done = Some(p["data"].clone());
+            }
+            if dash_done.is_some() && pl_done.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let dash_job = dash_done.expect("DASH Bearer download must complete");
+        let dash_path = std::path::PathBuf::from(dash_job["file_path"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read(&dash_path).unwrap(),
+            b"INIT-FTYP-MOOV-DASH-SEG-ONE-DASH-SEG-TWO"
+        );
+
+        let pl_job = pl_done.expect("Playlist parent must roll up to complete");
+        assert_eq!(pl_job["job_kind"], "playlist");
+        assert_eq!(pl_job["progress"], 100.0);
+
+        let list = engine.dispatch_v1(&json!({
+            "protocol_version": 1,
+            "request_id": "list-all",
+            "operation": "downloads.list",
+            "params": { "limit": 25 }
+        }));
+        let jobs = list["data"]["jobs"].as_array().unwrap();
+        let children: Vec<&Value> = jobs
+            .iter()
+            .filter(|j| j["parent_id"].as_str() == Some(pl_job_id.as_str()))
+            .collect();
+        assert_eq!(children.len(), 2, "Only selected items 1-2 should be created");
+        assert!(children.iter().all(|c| c["status"] == "complete"));
+
+        // Verify Bearer token NEVER persisted in SQLite!
+        let db_raw = std::fs::read(data_dir.join("vidgrab.db")).unwrap();
+        assert!(!String::from_utf8_lossy(&db_raw).contains(secret));
 
         server_handle.abort();
         engine.shutdown();

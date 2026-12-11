@@ -217,6 +217,37 @@ class ComponentPackagingTests(OfflineTestCase):
         self.assertEqual(component.findtext("id"), "com.vidgrab.desktop")
         self.assertEqual(component.findtext("project_license"), "MIT")
 
+    def test_linux_arm64_and_macos_targets_prepare_for_tauri_and_bundle_configs_are_valid(self):
+        import json
+
+        preparer = self.preparer()
+        for target in ("aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"):
+            with self.subTest(target=target):
+                bundle = self.root / f"bundle-{target}"
+                tools = bundle / "engine" / "_internal" / "tools"
+                notices = bundle / "engine" / "_internal" / "notices"
+                tools.mkdir(parents=True)
+                notices.mkdir(parents=True)
+                (tools / "manifest.json").write_text('{"schema":1,"engine":"rust","mode":"on-demand","bundled_tools":[]}')
+                for notice in ("LICENSE", "THIRD_PARTY.md", "GPLv3.ffmpeg.txt", "FONTS_LICENSE.txt"):
+                    (notices / notice).write_text(f"notice:{notice}\n", encoding="utf-8")
+                (bundle / "engine" / "vidgrab-engine").write_bytes(b"rust-engine")
+                (bundle / "vidgrab-native-host").write_bytes(b"native-host")
+                (bundle / "vidgrab-native-host").chmod(0o755)
+                tauri = self.root / f"tauri-{target}"
+                preparer.prepare(bundle, tauri, target=target)
+                self.assertEqual((tauri / "binaries" / f"vidgrab-native-host-{target}").read_bytes(), b"native-host")
+                self.assertEqual((tauri / "resources" / "engine" / "vidgrab-engine").read_bytes(), b"rust-engine")
+
+        repo = Path(__file__).resolve().parents[1]
+        win_cfg = json.loads((repo / "packaging" / "windows.bundle.json").read_text(encoding="utf-8"))
+        self.assertEqual(win_cfg["bundle"]["windows"]["webviewInstallMode"]["type"], "downloadBootstrapper")
+        mac_cfg = json.loads((repo / "packaging" / "macos.bundle.json").read_text(encoding="utf-8"))
+        self.assertIn("dmg", mac_cfg["bundle"]["targets"])
+        self.assertIn("app", mac_cfg["bundle"]["targets"])
+        for icon in mac_cfg["bundle"]["icon"]:
+            self.assertTrue((repo / "desktop" / "src-tauri" / icon).is_file(), f"Missing macOS icon {icon}")
+
 
 if __name__ == "__main__":
     import unittest

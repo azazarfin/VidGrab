@@ -3,7 +3,7 @@
     "targets": ["nsis"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "windows": {
-      "webviewInstallMode": {"type": "offlineInstaller", "silent": true},
+      "webviewInstallMode": {"type": "downloadBootstrapper", "silent": true},
       "nsis": {
         "installMode": "currentUser",
         "template": "../../packaging/windows.installer.nsi",

@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -149,7 +149,7 @@ pub fn read_legacy_config_file(path: &Path) -> Result<LegacyConfigImport, String
     if sym_meta.is_symlink() || !sym_meta.is_file() {
         return Err("Refused symlinked or non-regular legacy config file".to_owned());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -168,7 +168,7 @@ pub fn read_legacy_config_file(path: &Path) -> Result<LegacyConfigImport, String
         }
         f
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let mut file = OpenOptions::new().read(true).open(path).map_err(|e| e.to_string())?;
 
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -217,7 +217,7 @@ mod tests {
         assert!(parsed.warnings.iter().any(|w| w.contains("auto_update_ytdlp")));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn refuses_symlinked_legacy_config_file() {
         let root = std::env::temp_dir().join(format!("vidgrab-legacy-sym-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

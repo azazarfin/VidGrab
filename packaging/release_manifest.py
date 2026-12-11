@@ -289,7 +289,7 @@ def main():
     p_sign = sub.add_parser("sign", help="Create and sign update_manifest_version=1 JSON")
     p_sign.add_argument("--version", required=True)
     p_sign.add_argument("--channel", default="stable")
-    p_sign.add_argument("--platform", choices=("linux-x86_64", "windows-x64"), required=True)
+    p_sign.add_argument("--platform", choices=("linux-x86_64", "linux-aarch64", "windows-x64", "macos-arm64", "macos-x64"), required=True)
     p_sign.add_argument("--url", required=True)
     p_sign.add_argument("--archive", type=Path, required=True)
     p_sign.add_argument("--notices-sha256", required=True)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -13,16 +14,34 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+SUPPORTED_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+)
 
 
-def _stage_rust_engine(output: Path, cargo_target: Path, suffix: str, components_dir: Path | None) -> dict:
+def default_target() -> str:
+    machine = platform.machine().lower()
+    if sys.platform == "win32":
+        return "x86_64-pc-windows-msvc"
+    if sys.platform == "darwin":
+        return "aarch64-apple-darwin" if machine in ("arm64", "aarch64") else "x86_64-apple-darwin"
+    if machine in ("aarch64", "arm64"):
+        return "aarch64-unknown-linux-gnu"
+    return "x86_64-unknown-linux-gnu"
+
+
+def _stage_rust_engine(output: Path, release_dir: Path, suffix: str, components_dir: Path | None) -> dict:
     engine_dir = output / "engine"
     tools_dir = engine_dir / "_internal" / "tools"
     notices_dir = engine_dir / "_internal" / "notices"
     tools_dir.mkdir(parents=True, exist_ok=True)
     notices_dir.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(cargo_target / "release" / ("vidgrab-engine" + suffix), engine_dir / ("vidgrab-engine" + suffix))
+    shutil.copy2(release_dir / ("vidgrab-engine" + suffix), engine_dir / ("vidgrab-engine" + suffix))
 
     bundled_tools = []
     if components_dir is not None:
@@ -71,15 +90,19 @@ def main():
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--download-dir", type=Path, required=True)
     parser.add_argument("--desktop", type=Path, help="Optional already-built Tauri executable")
+    parser.add_argument("--target", choices=SUPPORTED_TARGETS, default=None,
+                        help="Rust target triple (defaults to host platform/architecture)")
     parser.add_argument("--chrome-origin", default=os.environ.get("VIDGRAB_CHROME_ORIGIN"))
     parser.add_argument("--firefox-id", default=os.environ.get("VIDGRAB_FIREFOX_ID"))
     arguments = parser.parse_args()
-    if sys.platform not in ("linux", "win32"):
-        parser.error("Staging supports native Linux and Windows builds")
+    if sys.platform not in ("linux", "win32", "darwin"):
+        parser.error("Staging supports Linux, Windows, and macOS builds")
     if arguments.engine == "python" and arguments.components is None:
         parser.error("--components is required when staging --engine python")
-    suffix = ".exe" if sys.platform == "win32" else ""
-    target = "x86_64-pc-windows-msvc" if sys.platform == "win32" else "x86_64-unknown-linux-gnu"
+    host_target = default_target()
+    target = arguments.target or host_target
+    cross_compile = target != host_target
+    suffix = ".exe" if target.endswith("-windows-msvc") else ""
     output = arguments.output.resolve()
     if output.exists():
         parser.error("Choose a fresh output directory; staging never deletes an existing tree")
@@ -92,14 +115,18 @@ def main():
     cargo_packages = ["-p", "vidgrab-supervisor", "-p", "vidgrab-native-host"]
     if arguments.engine == "rust":
         cargo_packages = ["-p", "vidgrab-engine", *cargo_packages]
-    subprocess.run(["cargo", "build", "--locked", "--offline", "--release", *cargo_packages], cwd=ROOT, check=True)
+    cargo_cmd = ["cargo", "build", "--locked", "--offline", "--release", *cargo_packages]
+    if cross_compile:
+        cargo_cmd.extend(["--target", target])
+    subprocess.run(cargo_cmd, cwd=ROOT, check=True)
     output.mkdir(parents=True)
     cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     if not cargo_target.is_absolute():
         cargo_target = ROOT / cargo_target
+    release_dir = (cargo_target / target / "release") if cross_compile else (cargo_target / "release")
 
     if arguments.engine == "rust":
-        engine_meta = _stage_rust_engine(output, cargo_target, suffix, arguments.components)
+        engine_meta = _stage_rust_engine(output, release_dir, suffix, arguments.components)
     else:
         with tempfile.TemporaryDirectory(prefix="vidgrab-freeze-") as scratch:
             subprocess.run([
@@ -111,7 +138,7 @@ def main():
         engine_meta = {"mode": "frozen-python", "bundled_tools": ["ffmpeg", "ffprobe", "deno"]}
 
     for name in ("vidgrab-supervisor", "vidgrab-native-host"):
-        shutil.copy2(cargo_target / "release" / (name + suffix), output / (name + suffix))
+        shutil.copy2(release_dir / (name + suffix), output / (name + suffix))
     app = output / ("vidgrab-supervisor" + suffix)
     if arguments.desktop:
         app = output / ("vidgrab-desktop" + suffix)
@@ -136,10 +163,17 @@ def main():
         manifest = {"name": "com.vidgrab.companion", "description": "VidGrab desktop companion", "path": str(output / ("vidgrab-native-host" + suffix)), "type": "stdio", **allowlist}
         (native / f"{browser}.json").write_text(json.dumps(manifest, indent=2) + "\n")
     check_started = time.monotonic()
-    result = subprocess.run([str(output / "engine" / ("vidgrab-engine" + suffix)), "--self-check"],
-        env={**os.environ, "PATH": "", "PYTHONPATH": "", "PYTHONHOME": ""}, capture_output=True, text=True, check=True)
+    engine_bin = output / "engine" / ("vidgrab-engine" + suffix)
+    if cross_compile:
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            raise RuntimeError(f"Cross-compiled engine binary is missing or empty: {engine_bin}")
+        components_payload = {"engine": arguments.engine, "self_check": "skipped-cross-compile"}
+    else:
+        result = subprocess.run([str(engine_bin), "--self-check"],
+            env={**os.environ, "PATH": "", "PYTHONPATH": "", "PYTHONHOME": ""}, capture_output=True, text=True, check=True)
+        components_payload = json.loads(result.stdout)["components"]
     receipt = {"target": target, "engine": arguments.engine, **engine_meta,
-        "components": json.loads(result.stdout)["components"], "self_check_seconds": round(time.monotonic() - check_started, 3),
+        "components": components_payload, "self_check_seconds": round(time.monotonic() - check_started, 3),
         "build_seconds": round(time.monotonic() - started, 3),
         "unpacked_bytes": sum(path.stat().st_size for path in output.rglob("*") if path.is_file())}
     (output / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

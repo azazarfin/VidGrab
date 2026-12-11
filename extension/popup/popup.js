@@ -89,6 +89,21 @@ document.addEventListener("DOMContentLoaded", () => {
   const playlistDownloadDirInput = document.getElementById("playlist-download-dir-input");
   const batchDownloadDirInput = document.getElementById("batch-download-dir-input");
 
+  // Volatile Auth & Headers Drawer Elements
+  const modalAuthDrawer = document.getElementById("modal-auth-drawer");
+  const modalAuthBadge = document.getElementById("modal-auth-badge");
+  const modalBearerInput = document.getElementById("modal-bearer-input");
+  const modalBearerToggle = document.getElementById("modal-bearer-toggle");
+  const modalOriginInput = document.getElementById("modal-origin-input");
+  const modalRefererInput = document.getElementById("modal-referer-input");
+  const modalCustomHeadersInput = document.getElementById("modal-custom-headers-input");
+  const modalAllowedHostsInput = document.getElementById("modal-allowed-hosts-input");
+  const modalAuthReprobeBtn = document.getElementById("modal-auth-reprobe-btn");
+  const modalAuthClearBtn = document.getElementById("modal-auth-clear-btn");
+
+  let modalAuthDirty = false;
+  let modalHasCapturedAuth = false;
+
   // App State
   let tasksMap = new Map();
   let currentProbedUrl = "";
@@ -139,6 +154,214 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function isValidUrl(value) {
     try { window.vidGrabMediaUrl(value); return true; } catch { return false; }
+  }
+
+  function tokenizeShell(input) {
+    const tokens = [];
+    let current = "";
+    let quote = null;
+    let escaped = false;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (escaped) {
+        if (ch !== "\n" && ch !== "\r") current += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && quote !== "'") {
+        escaped = true;
+        continue;
+      }
+      if (quote) {
+        if (ch === quote) quote = null;
+        else current += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (/\s/u.test(ch)) {
+        if (current) { tokens.push(current); current = ""; }
+      } else {
+        current += ch;
+      }
+    }
+    if (current) tokens.push(current);
+    return tokens;
+  }
+
+  function parseRequestSnippet(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return null;
+    if (/^fetch\s*\(/iu.test(trimmed)) {
+      const urlMatch = trimmed.match(/fetch\s*\(\s*["'`](https?:\/\/[^"'`]+)["'`]/iu);
+      if (!urlMatch || !isValidUrl(urlMatch[1])) return null;
+      const headers = {};
+      const headersMatch = trimmed.match(/headers\s*:\s*\{([\s\S]*?)\}/iu);
+      if (headersMatch) {
+        const pairRe = /["'`]([^"'`]+)["'`]\s*:\s*["'`]([^"'`]+)["'`]/gu;
+        let m;
+        while ((m = pairRe.exec(headersMatch[1])) !== null) {
+          headers[m[1].trim()] = m[2].trim();
+        }
+      }
+      const refMatch = trimmed.match(/referrer\s*:\s*["'`](https?:\/\/[^"'`]+)["'`]/iu);
+      return { url: urlMatch[1], headers, referer: refMatch?.[1] || null };
+    }
+    if (!/^curl(?:\.exe)?\s+/iu.test(trimmed)) return null;
+    const normalized = trimmed.replace(/\\\r?\n/gu, " ").replace(/\^\r?\n/gu, " ");
+    const tokens = tokenizeShell(normalized);
+    let url = null;
+    const headers = {};
+    let referer = null;
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if ((tok === "-H" || tok === "--header") && tokens[i + 1]) {
+        const rawHdr = tokens[++i];
+        const idx = rawHdr.indexOf(":");
+        if (idx > 0) {
+          const name = rawHdr.slice(0, idx).trim();
+          const val = rawHdr.slice(idx + 1).trim();
+          if (name.toLowerCase() === "referer") referer = val;
+          else if (name.toLowerCase() !== "cookie") headers[name] = val;
+        }
+      } else if ((tok === "-e" || tok === "--referer") && tokens[i + 1]) {
+        referer = tokens[++i];
+      } else if (tok === "--url" && tokens[i + 1]) {
+        url = tokens[++i];
+      } else if (!tok.startsWith("-") && !url && /^https?:\/\//iu.test(tok)) {
+        url = tok;
+      }
+    }
+    if (!url || !isValidUrl(url)) return null;
+    return { url, headers, referer };
+  }
+
+  function populateAuthDrawer(headers = {}, referer = null, markDirty = false) {
+    if (!modalBearerInput) return;
+    let bearer = "";
+    let origin = "";
+    const extras = [];
+    for (const [k, v] of Object.entries(headers || {})) {
+      const lower = k.toLowerCase();
+      if (lower === "authorization") {
+        bearer = v;
+      } else if (lower === "origin") {
+        origin = v;
+      } else if (lower === "referer") {
+        if (!referer) referer = v;
+      } else {
+        extras.push(`${k}: ${v}`);
+      }
+    }
+    modalBearerInput.value = bearer;
+    modalBearerInput.type = "password";
+    if (modalBearerToggle) modalBearerToggle.textContent = "Show";
+    if (modalOriginInput) modalOriginInput.value = origin;
+    if (modalRefererInput) modalRefererInput.value = referer || "";
+    if (modalCustomHeadersInput) modalCustomHeadersInput.value = extras.join("\n");
+    if (modalAllowedHostsInput && !markDirty) modalAllowedHostsInput.value = "";
+    modalAuthDirty = markDirty;
+    modalHasCapturedAuth = !markDirty && (Boolean(bearer || origin || extras.length || referer));
+    updateAuthBadge();
+  }
+
+  function clearAuthDrawer(markDirty = false) {
+    if (modalBearerInput) {
+      modalBearerInput.value = "";
+      modalBearerInput.type = "password";
+    }
+    if (modalBearerToggle) modalBearerToggle.textContent = "Show";
+    if (modalOriginInput) modalOriginInput.value = "";
+    if (modalRefererInput) modalRefererInput.value = "";
+    if (modalCustomHeadersInput) modalCustomHeadersInput.value = "";
+    if (modalAllowedHostsInput) modalAllowedHostsInput.value = "";
+    if (modalAuthDrawer) modalAuthDrawer.open = false;
+    modalAuthDirty = markDirty;
+    modalHasCapturedAuth = false;
+    updateAuthBadge();
+  }
+
+  function collectModalCustomAuth() {
+    if (!modalAuthDirty) return null;
+    const headers = {};
+    const rawBearer = modalBearerInput?.value.trim() || "";
+    if (rawBearer) {
+      headers.Authorization = /^bearer\s+/iu.test(rawBearer) || /^basic\s+/iu.test(rawBearer)
+        ? rawBearer
+        : "Bearer " + rawBearer;
+    }
+    const rawOrigin = modalOriginInput?.value.trim() || "";
+    if (rawOrigin) headers.Origin = rawOrigin;
+    const rawExtras = modalCustomHeadersInput?.value || "";
+    for (const line of rawExtras.split(/\r?\n/u)) {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        const name = line.slice(0, idx).trim();
+        const value = line.slice(idx + 1).trim();
+        if (name && value) headers[name] = value;
+      }
+    }
+    const referer = modalRefererInput?.value.trim() || null;
+    const hostsRaw = modalAllowedHostsInput?.value.trim() || "";
+    const allowed_header_hosts = hostsRaw
+      ? hostsRaw.split(/[,\s]+/u).map(s => s.trim()).filter(Boolean)
+      : null;
+    return {
+      headers: Object.keys(headers).length ? headers : null,
+      headers_edited: true,
+      referer,
+      allowed_header_hosts,
+    };
+  }
+
+  function updateAuthBadge() {
+    if (!modalAuthBadge) return;
+    let count = 0;
+    if (modalBearerInput?.value.trim()) count += 1;
+    if (modalOriginInput?.value.trim()) count += 1;
+    if (modalRefererInput?.value.trim()) count += 1;
+    const extras = (modalCustomHeadersInput?.value || "").split(/\r?\n/u).filter(l => l.includes(":")).length;
+    count += extras;
+    if (count > 0) {
+      modalAuthBadge.textContent = modalAuthDirty
+        ? `${count} header${count === 1 ? "" : "s"}`
+        : `Captured (${count})`;
+      modalAuthBadge.hidden = false;
+    } else {
+      modalAuthBadge.textContent = "";
+      modalAuthBadge.hidden = true;
+    }
+  }
+
+  for (const field of [modalBearerInput, modalOriginInput, modalRefererInput, modalCustomHeadersInput, modalAllowedHostsInput]) {
+    if (field) {
+      field.addEventListener("input", () => {
+        modalAuthDirty = true;
+        updateAuthBadge();
+      });
+    }
+  }
+  if (modalBearerToggle && modalBearerInput) {
+    modalBearerToggle.addEventListener("click", () => {
+      const showing = modalBearerInput.type === "text";
+      modalBearerInput.type = showing ? "password" : "text";
+      modalBearerToggle.textContent = showing ? "Show" : "Hide";
+    });
+  }
+  if (modalAuthClearBtn) {
+    modalAuthClearBtn.addEventListener("click", () => {
+      clearAuthDrawer(true);
+      if (modalAuthDrawer) modalAuthDrawer.open = true;
+    });
+  }
+  if (modalAuthReprobeBtn) {
+    modalAuthReprobeBtn.addEventListener("click", () => {
+      if (!currentProbedUrl) return;
+      modalAuthDirty = true;
+      void triggerProbe(currentProbedUrl, true, currentCandidate, null, { preserveAuth: true });
+    });
   }
 
   async function refreshPermissions() {
@@ -420,13 +643,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // --- Quick Download Trigger & Probe ---
   function submitInputUrl() {
-    const url = videoUrlInput.value.trim();
-    if (!url) return;
-    if (!isValidUrl(url)) {
-      showClientStatus("Enter an HTTP or HTTPS media URL without embedded credentials.", true);
+    const raw = videoUrlInput.value.trim();
+    if (!raw) return;
+    const snippet = parseRequestSnippet(raw);
+    if (snippet) {
+      videoUrlInput.value = snippet.url;
+      populateAuthDrawer(snippet.headers, snippet.referer, true);
+      if (modalAuthDrawer) modalAuthDrawer.open = true;
+      showClientStatus("Extracted URL and volatile auth headers from request snippet.");
+      void triggerProbe(snippet.url, false, null, null, { preserveAuth: true });
       return;
     }
-    triggerProbe(url);
+    if (!isValidUrl(raw)) {
+      showClientStatus("Enter an HTTP/HTTPS media URL or paste a DevTools cURL/fetch command.", true);
+      return;
+    }
+    triggerProbe(raw);
   }
 
   downloadBtn.addEventListener("click", submitInputUrl);
@@ -549,20 +781,35 @@ document.addEventListener("DOMContentLoaded", () => {
     if (currentProbedData && !actionBusy) modalStartBtn.disabled = false;
   });
 
-  async function triggerProbe(url, fresh = false, candidate = null, review = null) {
+  async function triggerProbe(url, fresh = false, candidate = null, review = null, { preserveAuth = false, expandAuth = false } = {}) {
     const sequence = ++probeNumber;
     if (review === null) expiredProbeRefreshed = false;
     needsQualityChoice = false;
     currentProbedUrl = url;
     currentProbedData = null;
     currentCandidate = candidate;
+    if (!preserveAuth) {
+      clearAuthDrawer(false);
+    }
+    if (expandAuth && modalAuthDrawer) {
+      modalAuthDrawer.open = true;
+    }
     showModalLoading();
     updateDefaults();
     clearProbeRecovery();
     formatModal.classList.add("active");
     if (!formatModal.open) formatModal.showModal();
+    if (!preserveAuth && candidate?.has_auth_headers && typeof api.getCapturedHeaders === "function") {
+      try {
+        const captured = await api.getCapturedHeaders(candidate);
+        if (sequence === probeNumber && captured && (Object.keys(captured.headers || {}).length || captured.referer)) {
+          populateAuthDrawer(captured.headers || {}, captured.referer || null, false);
+        }
+      } catch {}
+    }
     try {
-      const info = await api.probeUrl(url, { fresh, candidate_id: candidate?.id || null });
+      const custom_auth = collectModalCustomAuth();
+      const info = await api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...(custom_auth ? { custom_auth } : {}) });
       if (sequence !== probeNumber || currentProbedUrl !== url) return;
       currentProbedData = info;
       showModalDetails(info);
@@ -573,7 +820,7 @@ document.addEventListener("DOMContentLoaded", () => {
       showProbeFailure(error);
     }
   }
-  freshProbeBtn.addEventListener("click", () => { if (currentProbedUrl) void triggerProbe(currentProbedUrl, true, currentCandidate); });
+  freshProbeBtn.addEventListener("click", () => { if (currentProbedUrl) void triggerProbe(currentProbedUrl, true, currentCandidate, null, { preserveAuth: modalAuthDirty }); });
 
   // --- Extended Option Listeners ---
   optionAudioOnly.addEventListener("change", () => {
@@ -657,11 +904,6 @@ document.addEventListener("DOMContentLoaded", () => {
         info.entries.forEach((entry, idx) => {
           const row = document.createElement("div");
           row.className = "playlist-entry-row";
-          row.style.display = "flex";
-          row.style.alignItems = "center";
-          row.style.gap = "10px";
-          row.style.padding = "6px 8px";
-          row.style.borderBottom = "1px solid rgba(255,255,255,0.03)";
 
           const checkbox = document.createElement("input");
           checkbox.type = "checkbox";
@@ -676,23 +918,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
           const thumbnail = document.createElement("img");
           thumbnail.src = entry.thumbnail || "../icons/icon128.png";
-          thumbnail.style.width = "40px";
-          thumbnail.style.height = "24px";
-          thumbnail.style.objectFit = "cover";
-          thumbnail.style.borderRadius = "4px";
+          thumbnail.className = "playlist-entry-thumb";
+          thumbnail.alt = "";
 
           const titleText = document.createElement("span");
           titleText.textContent = `${idx + 1}. ${entry.title}`;
-          titleText.style.flex = "1";
-          titleText.style.fontSize = "12px";
-          titleText.style.whiteSpace = "nowrap";
-          titleText.style.overflow = "hidden";
-          titleText.style.textOverflow = "ellipsis";
+          titleText.className = "playlist-entry-title";
 
           const durationText = document.createElement("span");
           durationText.textContent = entry.duration ? formatDuration(entry.duration) : "";
-          durationText.style.fontSize = "12px";
-          durationText.style.color = "var(--text-secondary)";
+          durationText.className = "playlist-entry-dur tabular";
 
           row.append(checkbox, thumbnail, titleText, durationText);
           playlistEntriesList.appendChild(row);
@@ -762,6 +997,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function closeModal() {
     ++probeNumber;
     clearProbeRecovery();
+    clearAuthDrawer(false);
     formatModal.classList.remove("active");
     if (formatModal.open) formatModal.close();
     currentProbedUrl = "";
@@ -807,8 +1043,9 @@ document.addEventListener("DOMContentLoaded", () => {
           subtitle_format: subtitleFormatSelect.value, embed_subtitles: optionEmbedSubtitles.checked,
           embed_thumbnail: optionThumbnail.checked };
       }
+      const custom_auth = collectModalCustomAuth();
       await api.startDownload(currentProbedUrl, formatId, customTitleInput.value || currentProbedData.title,
-        currentProbedData.thumbnail, options, { candidate_id: currentCandidate?.id || null, probe_id: probeId });
+        currentProbedData.thumbnail, options, { candidate_id: currentCandidate?.id || null, probe_id: probeId, ...(custom_auth ? { custom_auth } : {}) });
       videoUrlInput.value = "";
       closeModal();
       await api.sync();
@@ -819,7 +1056,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (error.code === "PROBE_EXPIRED" && !api.session.pending) {
         if (!expiredProbeRefreshed) {
           expiredProbeRefreshed = true;
-          await triggerProbe(currentProbedUrl, true, currentCandidate, review);
+          await triggerProbe(currentProbedUrl, true, currentCandidate, review, { preserveAuth: modalAuthDirty });
         } else showProbeFailure({ ...error, message: "The refreshed selection expired again. Probe explicitly to review new formats." });
         return;
       }
@@ -878,28 +1115,25 @@ document.addEventListener("DOMContentLoaded", () => {
       videos.forEach((video) => {
         const card = document.createElement("div");
         card.className = "download-card";
-        card.style.paddingLeft = "8px";
 
         let hostname = "";
         try { hostname = new URL(video.url).hostname; } catch { hostname = video.url; }
         const isChecked = selectedDetectedUrls.has(selectionKey(video));
 
         card.innerHTML = `
-          <label class="checkbox-container" style="margin: 0; padding-left: 16px; align-self: center; width: 16px; height: 16px;">
+          <label class="checkbox-container detected-checkbox-wrap">
             <input type="checkbox" class="detected-item-checkbox">
-            <span class="checkbox-checkmark" style="left: 0;"></span>
+            <span class="checkbox-checkmark"></span>
           </label>
-          <img class="card-thumbnail" src="../icons/icon128.png" alt="Thumbnail">
+          <img class="card-thumbnail" src="../icons/icon128.png" alt="">
           <div class="card-content">
             <div class="card-title"></div>
             <div class="card-meta">
-              <span class="card-status-badge complete" style="background: rgba(124, 107, 240, 0.15); color: #b5acff; border-color: rgba(124, 107, 240, 0.3);">
-                Detected
-              </span>
-              <span class="meta-details" style="text-overflow: ellipsis; overflow: hidden; white-space: nowrap; max-width: 160px;"></span>
+              <span class="card-status-badge detected-kind-badge">Detected</span>
+              <span class="meta-details"></span>
               <div class="card-actions">
                 <button class="icon-button download-detected-btn" type="button" title="Download Video">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
                 </button>
               </div>
             </div>
@@ -925,6 +1159,17 @@ document.addEventListener("DOMContentLoaded", () => {
           authBadge.textContent = "Bearer / Auth";
           authBadge.title = "Volatile request auth headers captured in memory for this stream";
           card.querySelector(".card-status-badge").insertAdjacentElement("afterend", authBadge);
+
+          const inspectAuthBtn = document.createElement("button");
+          inspectAuthBtn.className = "icon-button inspect-auth-btn";
+          inspectAuthBtn.type = "button";
+          inspectAuthBtn.title = "Inspect or edit captured auth headers";
+          inspectAuthBtn.setAttribute("aria-label", "Inspect or edit captured auth headers");
+          inspectAuthBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg>';
+          inspectAuthBtn.addEventListener("click", () => {
+            void triggerProbe(video.url, false, video, null, { expandAuth: true });
+          });
+          card.querySelector(".card-actions").prepend(inspectAuthBtn);
         }
         if (video.frame_url) {
           const frameHost = new URL(video.frame_url).hostname;

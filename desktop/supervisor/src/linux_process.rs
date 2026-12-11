@@ -20,6 +20,7 @@ impl OwnedProcess {
             .stdout(Stdio::piped())
             .stderr(log)
             .process_group(0);
+        #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(|| {
                 let parent = libc::getppid();

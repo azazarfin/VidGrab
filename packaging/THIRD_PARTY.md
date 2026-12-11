@@ -32,7 +32,7 @@ FFmpeg and ffprobe executables are redistributed as standalone external tools in
 - **Tauri 2 & Rust Crates (`Cargo.lock`):** Tauri (`2.x`), `serde`, `serde_json`, `sha2`, `getrandom`, `libc`, `windows-sys`, `gtk-rs` / `gio` are licensed under `MIT OR Apache-2.0`.
 - **Linux AppImage Runtime (`linuxdeploy` / `AppImageKit`):** MIT License; dynamically packaged against the Ubuntu 24.04 (`glibc <= 2.39`) compatibility baseline verified by `packaging/check_abi.py`.
 - **Windows NSIS Installer Template:** `packaging/windows.installer.nsi` derives from Tauri upstream commit `52081e0` under its MIT/Apache-2.0 license (original template SHA-256 `d00089d3b1a2c4a30d7b6e098079100cb8f25e980f84d4515aca4597b95e967d`). Release customization selects per-user `currentUser` installation and replaces forceful Restart Manager closure with `vidgrab-supervisor.exe` idle-only hooks (`windows.nsis.nsh`). NSIS itself uses the zlib/libpng license.
-- **Microsoft Edge WebView2 Offline Installer (`Windows`):** Bundled in Windows NSIS releases via Tauri's `offlineInstaller` mode (`.exe` redistributable) subject to the Microsoft Edge WebView2 Software License Terms; installed per-user without elevation only if a compatible system WebView2 runtime is absent.
+- **Microsoft Edge WebView2 Bootstrapper (`Windows`):** Windows NSIS releases use Tauri's `downloadBootstrapper` mode subject to the Microsoft Edge WebView2 Software License Terms; the lightweight bootstrapper runs per-user without elevation only if a compatible system WebView2 runtime is absent.
 
 ## 5. Desktop & Extension Frontend Assets
 

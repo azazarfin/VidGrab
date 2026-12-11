@@ -36,6 +36,56 @@
       || (host.startsWith('*.') && (url.hostname === host.slice(2) || url.hostname.endsWith(host.slice(1))));
   }
 
+  function sanitizeCustomHeaders(rawHeaders) {
+    if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return null;
+    const cleaned = {};
+    let count = 0;
+    for (const [rawName, rawVal] of Object.entries(rawHeaders)) {
+      if (typeof rawName !== 'string' || typeof rawVal !== 'string') continue;
+      const name = rawName.trim();
+      const val = rawVal.trim();
+      const lower = name.toLowerCase();
+      if (!name || !val || name.length > 128 || val.length > 8192) continue;
+      if (!/^[A-Za-z0-9-]+$/u.test(name) || /[\u0000-\u001f\u007f]/u.test(val)) continue;
+      if (['cookie', 'host', 'range', 'connection', 'keep-alive', 'transfer-encoding', 'content-length'].includes(lower)
+          || lower.startsWith('proxy-') || lower.startsWith('sec-')) continue;
+      if (count >= 16) break;
+      cleaned[name] = val;
+      count += 1;
+    }
+    return count > 0 ? cleaned : null;
+  }
+
+  function sanitizeAllowedHosts(rawHosts) {
+    if (!Array.isArray(rawHosts)) return null;
+    const cleaned = [];
+    for (const item of rawHosts) {
+      if (typeof item !== 'string') continue;
+      const host = item.trim().toLowerCase();
+      if (!host || host.length > 255 || !/^(?:\*\.)?[a-z0-9.-]+$/u.test(host)) continue;
+      if (!cleaned.includes(host)) cleaned.push(host);
+      if (cleaned.length >= 16) break;
+    }
+    return cleaned.length > 0 ? cleaned : null;
+  }
+
+  function sanitizeCustomAuth(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const headers = raw.headers !== undefined ? sanitizeCustomHeaders(raw.headers) : undefined;
+    const allowed_header_hosts = sanitizeAllowedHosts(raw.allowed_header_hosts);
+    let referer = null;
+    if (typeof raw.referer === 'string' && raw.referer.trim()) {
+      try { referer = mediaUrl(raw.referer.trim()).href; } catch {}
+    }
+    if (headers === undefined && !allowed_header_hosts && !referer && raw.headers_edited !== true) return null;
+    return {
+      headers: headers || null,
+      headers_edited: raw.headers_edited === true,
+      allowed_header_hosts,
+      referer,
+    };
+  }
+
   const canonical = value => Array.isArray(value) ? value.map(canonical)
     : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
   async function fingerprint(request, exact = false) {
@@ -178,16 +228,39 @@
       return { ...candidate, forwarded_referer: global.vidGrabMedia.referrer(candidate.frame_url, url, live?.referrer_policy) };
     }
 
-    async prepareAuth(url, jobId = null, fresh = false, candidateId = null) {
-      mediaUrl(url);
+    async getCapturedHeaders(candidate) {
+      if (!candidate || typeof candidate.url !== 'string') return { headers: {}, referer: null };
+      const tabId = candidate.browser_context?.tab_id;
+      const frameId = candidate.browser_context?.frame_id ?? 0;
       if (browserPage) {
-        const response = await send({ type: 'companion.context', url, job_id: jobId, fresh, candidate_id: candidateId });
+        try {
+          const response = await send({
+            type: 'companion.captured_headers',
+            tab_id: Number.isInteger(tabId) ? tabId : null,
+            frame_id: Number.isInteger(frameId) ? frameId : 0,
+            url: candidate.url,
+          });
+          if (response?.ok && response.data) return response.data;
+        } catch {}
+        return { headers: {}, referer: null };
+      }
+      if (!Number.isInteger(tabId)) return { headers: {}, referer: null };
+      return global.vidGrabObservation?.getCapturedHeaders?.(tabId, frameId, candidate.url) || { headers: {}, referer: null };
+    }
+
+    async prepareAuth(url, jobId = null, fresh = false, candidateId = null, customAuth = null) {
+      mediaUrl(url);
+      const override = sanitizeCustomAuth(customAuth);
+      if (browserPage) {
+        const payload = { type: 'companion.context', url, job_id: jobId, fresh, candidate_id: candidateId };
+        if (override) payload.custom_auth = override;
+        const response = await send(payload);
         if (!response?.ok) throw failure(response?.error?.code || 'APP_UNAVAILABLE', response?.error?.message || 'Browser authentication is unavailable');
         return response.data;
       }
       const permission = await this.getPermissions(url);
       const candidate = await this.selectedCandidate(url, candidateId, permission);
-      if (!permission.cookie_forwarding_enabled && !candidate) return null;
+      if (!permission.cookie_forwarding_enabled && !candidate && !override) return null;
       if (candidate && (!permission.site_granted || [candidate.page_url, candidate.frame_url]
         .some(source => !permission.origins.some(pattern => originGranted(pattern, mediaUrl(source)))))) {
         throw failure('BROWSER_CONNECTION_UNAVAILABLE', 'Allow browser access to the source page and media site, then select the media again.');
@@ -227,11 +300,24 @@
         ? global.vidGrabObservation?.getCapturedHeaders?.(capturedTabId, capturedFrameId, url) || null
         : null;
       const supportsCustomHeaders = this.session.state.capabilities?.features?.includes('auth.custom_headers') === true;
-      const customHeaders = supportsCustomHeaders && captured?.headers && Object.keys(captured.headers).length
-        ? captured.headers : null;
-      if (!referer && captured?.referer) referer = captured.referer;
+      let mergedHeaders = null;
+      if (supportsCustomHeaders) {
+        if (override?.headers_edited) {
+          mergedHeaders = override.headers;
+        } else if (override?.headers || captured?.headers) {
+          const combined = { ...(captured?.headers || {}), ...(override?.headers || {}) };
+          mergedHeaders = Object.keys(combined).length ? combined : null;
+        }
+      }
+      const customHeaders = mergedHeaders;
+      const allowedHeaderHosts = supportsCustomHeaders && override?.allowed_header_hosts ? override.allowed_header_hosts : null;
+      if (override?.referer) referer = override.referer;
+      else if (!referer && captured?.referer) referer = captured.referer;
+      const headerDigest = customHeaders
+        ? [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(canonical(customHeaders)))))].map(b => b.toString(16).padStart(2, '0')).join('')
+        : null;
       const scope = JSON.stringify([url, jobId, candidate?.id || null, storeId,
-        candidate?.browser_context?.document_token || null, referer, customHeaders ? Object.keys(customHeaders).sort() : null]);
+        candidate?.browser_context?.document_token || null, referer, headerDigest, allowedHeaderHosts]);
       const existing = this.contexts.get(scope);
       if (!fresh && existing?.instance_id === instance && existing.expires_at > Date.now() / 1000 + 5) return existing;
       this.contexts.delete(scope);
@@ -243,12 +329,13 @@
       if (observedCookies.length && !cookies.length) {
         throw failure('BROWSER_CONNECTION_UNAVAILABLE', 'Open the source site in its own tab and share fresh cookies there. This embedded session uses partitioned cookies.');
       }
-      if (!cookies?.length && !candidate && !customHeaders) return null;
+      if (!cookies?.length && !candidate && !customHeaders && !override?.referer) return null;
       const permitted = ['domain', 'path', 'name', 'value', 'secure', 'expirationDate'];
       const payload = cookies.map(cookie => Object.fromEntries(permitted.filter(key => cookie[key] !== undefined).map(key => [key, cookie[key]])));
       const params = { instance_id: instance, url, cookies: payload, ttl_seconds: 300,
         ...(jobId ? { job_id: jobId } : {}), ...(global.navigator?.userAgent ? { user_agent: global.navigator.userAgent } : {}),
-        ...(referer ? { referer } : {}), ...(customHeaders ? { headers: customHeaders } : {}) };
+        ...(referer ? { referer } : {}), ...(customHeaders ? { headers: customHeaders } : {}),
+        ...(allowedHeaderHosts ? { allowed_header_hosts: allowedHeaderHosts } : {}) };
       const result = await this.client.request('auth.create', params, { request_id: identify(), idempotency_key: identify() });
       for (const [key, value] of this.contexts) if (value.expires_at <= Date.now() / 1000 || value.instance_id !== instance) this.contexts.delete(key);
       if (this.contexts.size >= 128) this.contexts.delete(this.contexts.keys().next().value);
@@ -261,15 +348,15 @@
       if (!this.session.state.capabilities.features.includes(feature)) throw failure('APP_INCOMPATIBLE', message);
     }
 
-    async probeUrl(url, { fresh = false, job_id = null, candidate_id = null } = {}) {
+    async probeUrl(url, { fresh = false, job_id = null, candidate_id = null, custom_auth = null } = {}) {
       await this.requireFeature('probes.fresh', 'Update VidGrab to review media formats and refresh expired selections');
-      const context = await this.prepareAuth(url, job_id, fresh, candidate_id);
+      const context = await this.prepareAuth(url, job_id, fresh, candidate_id, custom_auth);
       return this.session.read('probes.create', { url, format_limit: 40, entry_limit: 128,
         ...(fresh ? { fresh: true } : {}),
         ...(context ? { auth_ref: context.reference } : {}), ...(job_id ? { job_id } : {}) });
     }
 
-    async startDownload(url, formatId = null, title = null, thumbnailUrl = null, options = {}, { candidate_id = null, probe_id = null } = {}) {
+    async startDownload(url, formatId = null, title = null, thumbnailUrl = null, options = {}, { candidate_id = null, probe_id = null, custom_auth = null } = {}) {
       mediaUrl(url);
       if (this.session.pending) throw failure('REQUEST_OUTCOME_UNKNOWN', 'Check the previous request before adding another download');
       const optionKeys = ['download_subtitles', 'subtitle_langs', 'subtitle_format', 'embed_subtitles', 'embed_thumbnail', 'is_playlist', 'playlist_items'];
@@ -277,7 +364,7 @@
         throw failure('UNSUPPORTED_OPTION', 'Change the save location and other download defaults in Settings');
       }
       if (probe_id !== null) await this.requireFeature('probes.fresh', 'Update VidGrab to download a reviewed media format');
-      const context = await this.prepareAuth(url, null, false, candidate_id);
+      const context = await this.prepareAuth(url, null, false, candidate_id, custom_auth);
       const params = { url, format_id: formatId || null, title, thumbnail_url: thumbnailUrl,
         audio_only: options.audio_only === true, audio_format: options.audio_format || 'mp3',
         options: Object.fromEntries(optionKeys.filter(key => options[key] !== undefined).map(key => [key, options[key]])),

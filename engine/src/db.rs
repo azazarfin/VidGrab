@@ -777,6 +777,189 @@ impl Database {
         Some(claimed)
     }
 
+    fn sync_playlist_parent_tx(conn: &Connection, parent_id: &str) {
+        let current: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT status, revision FROM downloads WHERE id = ?1 AND job_kind = 'playlist'",
+                params![parent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((cur_status, cur_rev)) = current else { return; };
+
+        let children: Vec<(String, f64)> = conn
+            .prepare("SELECT status, COALESCE(progress, 0.0) FROM downloads WHERE parent_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![parent_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        if children.is_empty() {
+            return;
+        }
+
+        let total = children.len();
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = 0usize;
+        let mut unfinished = 0usize;
+        let mut progress_sum = 0.0_f64;
+
+        for (st, prog) in &children {
+            match st.as_str() {
+                "complete" => {
+                    completed += 1;
+                    progress_sum += 100.0;
+                }
+                "failed" => {
+                    failed += 1;
+                    progress_sum += prog.clamp(0.0, 100.0);
+                }
+                "cancelled" => {
+                    cancelled += 1;
+                    progress_sum += prog.clamp(0.0, 100.0);
+                }
+                _ => {
+                    unfinished += 1;
+                    progress_sum += prog.clamp(0.0, 100.0);
+                }
+            }
+        }
+
+        let avg_progress = (progress_sum / total as f64).clamp(0.0, 100.0);
+        let (next_status, err_code, err_msg, completed_at): (&str, Option<&str>, Option<String>, Option<String>) =
+            if unfinished > 0 {
+                ("waiting_for_children", None, None, None)
+            } else if completed == total {
+                ("complete", None, None, Some(Utc::now().to_rfc3339()))
+            } else if cancelled == total {
+                ("cancelled", None, None, None)
+            } else {
+                (
+                    "failed",
+                    Some("PLAYLIST_PARTIAL_FAILURE"),
+                    Some(format!("{completed} of {total} playlist items completed; {failed} failed, {cancelled} cancelled")),
+                    None,
+                )
+            };
+
+        if cur_status == "cancelled" && next_status != "cancelled" {
+            return;
+        }
+
+        let next_rev = (cur_rev + 1) as u64;
+        let final_progress = if next_status == "complete" { 100.0 } else { avg_progress };
+        let _ = conn.execute(
+            "UPDATE downloads SET status = ?1, progress = ?2, speed = 0, eta = NULL,
+             error_code = ?3, error_message = ?4, completed_at = COALESCE(?5, completed_at), revision = ?6
+             WHERE id = ?7",
+            params![
+                next_status,
+                final_progress,
+                err_code,
+                err_msg,
+                completed_at,
+                next_rev as i64,
+                parent_id
+            ],
+        );
+        Self::record_event_tx(conn, "downloads", Some(parent_id), next_rev, "changed");
+    }
+
+    pub fn unfinished_child_ids(&self, parent_id: &str) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else { return vec![]; };
+        conn.prepare(
+            "SELECT id FROM downloads WHERE parent_id = ?1 AND status NOT IN ('complete', 'failed', 'cancelled')",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![parent_id], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn expand_playlist_children(
+        &self,
+        parent_id: &str,
+        playlist_title: Option<&str>,
+        entries: &[crate::playlist::PlaylistEntry],
+        format_selected: Option<&str>,
+        priority: i64,
+        auth_required: bool,
+        child_options: &Value,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::new("INTERNAL_ERROR", "DB lock"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+
+        let parent_state: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT status, revision FROM downloads WHERE id = ?1 AND job_kind = 'playlist'",
+                params![parent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+        let Some((status, cur_rev)) = parent_state else {
+            return Err(DbError::new("NOT_FOUND", "Playlist parent no longer exists"));
+        };
+        if matches!(status.as_str(), "cancelled" | "cancelling" | "complete" | "failed") {
+            return Ok(vec![]);
+        }
+
+        let opts_str = serde_json::to_string(child_options).unwrap_or_else(|_| "{}".into());
+        let mut created = Vec::with_capacity(entries.len());
+        let now = Utc::now().to_rfc3339();
+
+        for entry in entries {
+            let child_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO downloads
+                 (id, url, title, thumbnail_url, status, progress, speed, format_selected, created_at,
+                  download_options, auth_required, job_kind, parent_id, playlist_index, revision, priority)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', 0.0, 0.0, ?5, ?6, ?7, ?8, 'media', ?9, ?10, 1, ?11)",
+                params![
+                    &child_id,
+                    &entry.url,
+                    entry.title.as_deref(),
+                    entry.thumbnail_url.as_deref(),
+                    format_selected,
+                    &now,
+                    &opts_str,
+                    if auth_required { 1 } else { 0 },
+                    parent_id,
+                    entry.position as i64,
+                    priority.clamp(-10, 10)
+                ],
+            )
+            .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+            Self::record_event_tx(&tx, "downloads", Some(&child_id), 1, "changed");
+            created.push((child_id, entry.url.clone()));
+        }
+
+        let next_rev = (cur_rev + 1) as u64;
+        tx.execute(
+            "UPDATE downloads SET status = 'waiting_for_children', progress = 0.0, speed = 0.0, eta = NULL,
+             title = COALESCE(?1, title), error_code = NULL, error_message = NULL, revision = ?2
+             WHERE id = ?3",
+            params![playlist_title, next_rev as i64, parent_id],
+        )
+        .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+        Self::record_event_tx(&tx, "downloads", Some(parent_id), next_rev, "changed");
+
+        tx.commit()
+            .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+        Ok(created)
+    }
+
     pub fn update_progress(
         &self,
         job_id: &str,
@@ -788,9 +971,16 @@ impl Database {
         title: Option<&str>,
     ) {
         let Ok(conn) = self.conn.lock() else { return; };
-        let current_rev: i64 = conn
-            .query_row("SELECT revision FROM downloads WHERE id = ?1", params![job_id], |r| r.get(0))
-            .unwrap_or(1);
+        let current_meta: Option<(i64, Option<String>)> = conn
+            .query_row(
+                "SELECT revision, parent_id FROM downloads WHERE id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (current_rev, parent_id) = current_meta.unwrap_or((1, None));
         let next_rev = (current_rev + 1) as u64;
         let updated = conn
             .execute(
@@ -811,6 +1001,9 @@ impl Database {
             .unwrap_or(0);
         if updated > 0 {
             Self::record_event_tx(&conn, "downloads", Some(job_id), next_rev, "changed");
+            if let Some(pid) = parent_id.as_deref() {
+                Self::sync_playlist_parent_tx(&conn, pid);
+            }
         }
     }
 
@@ -825,14 +1018,16 @@ impl Database {
         error_message: Option<&str>,
     ) {
         let Ok(conn) = self.conn.lock() else { return; };
-        let current: Option<(String, i64)> = conn
-            .query_row("SELECT status, revision FROM downloads WHERE id = ?1", params![job_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        let current: Option<(String, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT status, revision, parent_id FROM downloads WHERE id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()
             .ok()
             .flatten();
-        let Some((cur_status, cur_rev)) = current else { return; };
+        let Some((cur_status, cur_rev, parent_id)) = current else { return; };
         if cur_status == "cancelled" && status != "cancelled" {
             return;
         }
@@ -862,6 +1057,9 @@ impl Database {
             ],
         );
         Self::record_event_tx(&conn, "downloads", Some(job_id), next_rev, "changed");
+        if let Some(pid) = parent_id.as_deref() {
+            Self::sync_playlist_parent_tx(&conn, pid);
+        }
     }
 
     pub fn apply_action(
@@ -942,6 +1140,28 @@ impl Database {
                     params![next_rev as i64, job_id],
                 )
                 .map_err(|e| DbError::new("INTERNAL_ERROR", e.to_string()))?;
+                // Atomic cascade: cancelling a playlist parent cancels all unfinished children in the same transaction.
+                if job.job_kind == "playlist" {
+                    let child_rows: Vec<(String, i64)> = tx
+                        .prepare(
+                            "SELECT id, revision FROM downloads WHERE parent_id = ?1 AND status NOT IN ('complete', 'failed', 'cancelled')",
+                        )
+                        .ok()
+                        .and_then(|mut s| {
+                            s.query_map(params![job_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                                .ok()
+                                .map(|rows| rows.flatten().collect())
+                        })
+                        .unwrap_or_default();
+                    for (cid, crev) in child_rows {
+                        let cnext = (crev + 1) as u64;
+                        let _ = tx.execute(
+                            "UPDATE downloads SET status = 'cancelled', speed = 0, eta = NULL, revision = ?1 WHERE id = ?2",
+                            params![cnext as i64, &cid],
+                        );
+                        Self::record_event_tx(&tx, "downloads", Some(&cid), cnext, "changed");
+                    }
+                }
             }
             "pause" => {
                 if matches!(job.status.as_str(), "complete" | "failed" | "cancelled" | "paused" | "pausing" | "postprocessing") {
@@ -1028,6 +1248,9 @@ impl Database {
         }
 
         Self::record_event_tx(&tx, "downloads", Some(job_id), next_rev, event_kind);
+        if let Some(pid) = job.parent_id.as_deref() {
+            Self::sync_playlist_parent_tx(&tx, pid);
+        }
         let result = json!({
             "job_id": job_id,
             "action": action,

@@ -9,12 +9,14 @@ use gtk::prelude::{FileChooserExt, NativeDialogExt};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 use tauri::{Emitter, Manager, State, menu::{Menu, MenuItem}, tray::TrayIconBuilder};
 use vidgrab_supervisor::{Config, Owner, UiEvent, contract, protocol, transport};
@@ -451,11 +453,77 @@ fn windows_pick_file(kind: FilePickerKind, initial_name: Option<&str>) -> Result
     Ok(Some(PathBuf::from(path)))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_pick_folder(initial: Option<PathBuf>) -> Result<Option<String>, String> {
+    let script = match initial.filter(|p| p.is_dir()).and_then(|p| p.to_str().map(str::to_owned)) {
+        Some(dir) => {
+            let escaped = dir.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(
+                "try\nset chosen to choose folder with prompt \"Choose download folder\" default location (POSIX file \"{escaped}\")\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try"
+            )
+        }
+        None => "try\nset chosen to choose folder with prompt \"Choose download folder\"\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try".to_owned(),
+    };
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("Could not open macOS folder chooser: {e}"))?;
+    if !output.status.success() {
+        return Err("Folder selection failed".to_owned());
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path.trim_end_matches('/').to_owned()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pick_file(kind: FilePickerKind, initial_name: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let script = match kind {
+        FilePickerKind::SaveDiagnosticsJson => {
+            let default_name = initial_name
+                .unwrap_or("vidgrab-diagnostics.json")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            format!(
+                "try\nset chosen to choose file name with prompt \"Export diagnostics report\" default name \"{default_name}\"\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try"
+            )
+        }
+        FilePickerKind::OpenLegacyJson => {
+            "try\nset chosen to choose file with prompt \"Import legacy config.json\" of type {\"json\"}\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try".to_owned()
+        }
+        FilePickerKind::OpenUrlList => {
+            "try\nset chosen to choose file with prompt \"Import URL list\" of type {\"txt\", \"public.plain-text\"}\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try".to_owned()
+        }
+    };
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("Could not open macOS file dialog: {e}"))?;
+    if !output.status.success() {
+        return Err("File selection failed".to_owned());
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(path)))
+    }
+}
+
 #[tauri::command]
 async fn pick_download_folder(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<Option<String>, String> {
     let initial = Some(state.config.download_dir.clone());
     #[cfg(target_os = "linux")]
     { linux_pick_folder(&app, initial) }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(move || macos_pick_folder(initial))
+            .await.map_err(|_| "Folder selection failed".to_owned())?
+    }
     #[cfg(windows)]
     {
         let _ = (app, initial);
@@ -468,6 +536,12 @@ async fn pick_download_folder(app: tauri::AppHandle, state: State<'_, DesktopSta
 async fn pick_url_list_file(app: tauri::AppHandle) -> Result<Option<Value>, String> {
     #[cfg(target_os = "linux")]
     let selected = linux_pick_file(&app, FilePickerKind::OpenUrlList, None)?;
+    #[cfg(target_os = "macos")]
+    let selected = {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(|| macos_pick_file(FilePickerKind::OpenUrlList, None))
+            .await.map_err(|_| "File selection failed".to_owned())??
+    };
     #[cfg(windows)]
     let selected = {
         let _ = app;
@@ -476,7 +550,7 @@ async fn pick_url_list_file(app: tauri::AppHandle) -> Result<Option<Value>, Stri
     };
     let Some(path) = selected else { return Ok(None); };
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)
             .map_err(|error| error.to_string())?;
         #[cfg(windows)]
@@ -525,6 +599,12 @@ async fn pick_url_list_file(app: tauri::AppHandle) -> Result<Option<Value>, Stri
 async fn pick_and_import_legacy_config(app: tauri::AppHandle) -> Result<Option<Value>, String> {
     #[cfg(target_os = "linux")]
     let selected = linux_pick_file(&app, FilePickerKind::OpenLegacyJson, None)?;
+    #[cfg(target_os = "macos")]
+    let selected = {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(|| macos_pick_file(FilePickerKind::OpenLegacyJson, None))
+            .await.map_err(|_| "File selection failed".to_owned())??
+    };
     #[cfg(windows)]
     let selected = {
         let _ = app;
@@ -608,7 +688,7 @@ fn validate_job_media_path(config: &Config, raw_path: &str, check_open_safe: boo
         }
     }
     if check_open_safe {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if metadata.permissions().mode() & 0o111 != 0 {
             return Err("Refused to directly execute a file with executable permissions; use Show in folder".to_owned());
         }
@@ -668,6 +748,19 @@ async fn reveal_download(job_id: String, state: State<'_, DesktopState>) -> Resu
         }
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Failed to reveal download in Finder".to_owned())
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -709,6 +802,18 @@ async fn open_download(job_id: String, state: State<'_, DesktopState>) -> Result
         let uri = gio::File::for_path(&path).uri();
         gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
             .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(&path)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Could not open the downloaded file with the default application".to_owned())
+        }
     }
     #[cfg(windows)]
     {
@@ -879,6 +984,12 @@ async fn diagnostics_report(state: State<'_, DesktopState>) -> Result<Value, Str
 async fn export_diagnostics_file(app: tauri::AppHandle, state: State<'_, DesktopState>) -> Result<Option<String>, String> {
     #[cfg(target_os = "linux")]
     let selected = linux_pick_file(&app, FilePickerKind::SaveDiagnosticsJson, Some("vidgrab-diagnostics.json"))?;
+    #[cfg(target_os = "macos")]
+    let selected = {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(|| macos_pick_file(FilePickerKind::SaveDiagnosticsJson, Some("vidgrab-diagnostics.json")))
+            .await.map_err(|_| "Save dialog failed".to_owned())??
+    };
     #[cfg(windows)]
     let selected = {
         let _ = app;
@@ -907,7 +1018,7 @@ async fn export_diagnostics_file(app: tauri::AppHandle, state: State<'_, Desktop
         }
         let mut bytes = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::io::Write;
             let mut file = OpenOptions::new().write(true).create(true)
@@ -961,6 +1072,14 @@ fn software_manager() -> Result<gio::DesktopAppInfo, String> {
 fn open_software_manager() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     { software_manager()?.launch(&[], None::<&gio::AppLaunchContext>).map_err(|error| error.to_string()) }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("/Applications")
+            .status()
+            .map_err(|error| error.to_string())?;
+        if status.success() { Ok(()) } else { Err("Open Applications in Finder to uninstall VidGrab".into()) }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
@@ -1059,6 +1178,7 @@ async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<Strin
     let candidate = [
         app_dir.as_ref().map(|d| d.join("extension")),
         app_dir.as_ref().and_then(|d| d.parent()).map(|d| d.join("share/vidgrab/extension")),
+        app_dir.as_ref().and_then(|d| d.parent()).map(|d| d.join("Resources/extension")),
         std::env::current_dir().ok().map(|d| d.join("extension")),
     ]
     .into_iter()
@@ -1072,6 +1192,16 @@ async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<Strin
         let uri = gio::File::for_path(&resolved).uri();
         gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
             .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(&resolved)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err("Could not open the extension folder".to_owned());
+        }
     }
     #[cfg(windows)]
     {
@@ -1107,7 +1237,7 @@ fn quit_companion(app: tauri::AppHandle, state: State<'_, DesktopState>) {
 
 fn tray_host_available() -> bool {
     if std::env::var_os("VIDGRAB_DISABLE_TRAY").is_some() { return false; }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     { return true; }
     #[cfg(target_os = "linux")]
     {
@@ -1284,6 +1414,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = window.set_focus();
                         }
                     });
+                }
+                UiEvent::EngineChanged(topic) => {
+                    let _ = handle.emit("vidgrab://engine-event", json!({ "topic": topic }));
                 }
                 UiEvent::Stopped => {
                     if let Ok(mut stopped) = owner_shutdown.stopped.lock() {

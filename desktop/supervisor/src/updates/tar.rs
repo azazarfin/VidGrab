@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
@@ -126,7 +126,7 @@ fn write_regular_file_streaming(dest: &Path, reader: &mut impl Read, size: usize
         }
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Duplicate archive entry"));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut file = {
         let unix_mode = if mode & 0o100 != 0 { 0o755 } else { 0o644 };
         OpenOptions::new()
@@ -141,7 +141,7 @@ fn write_regular_file_streaming(dest: &Path, reader: &mut impl Read, size: usize
         let _ = mode;
         OpenOptions::new().write(true).create_new(true).open(dest)?
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let mut file = {
         let _ = mode;
         OpenOptions::new().write(true).create_new(true).open(dest)?
@@ -156,7 +156,7 @@ fn write_regular_file_streaming(dest: &Path, reader: &mut impl Read, size: usize
             remaining -= to_read;
         }
         file.sync_all()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             let unix_mode = if mode & 0o100 != 0 { 0o755 } else { 0o644 };
             file.set_permissions(fs::Permissions::from_mode(unix_mode))?;

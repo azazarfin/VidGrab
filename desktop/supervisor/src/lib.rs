@@ -1,10 +1,10 @@
-//! P02 ownership spike with private Linux and Windows kernel boundaries.
-#[cfg(not(any(target_os = "linux", windows)))]
-compile_error!("The P02 native lifecycle spike supports Linux and Windows");
+//! P02 ownership spike with private Linux, macOS, and Windows kernel boundaries.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("VidGrab supervisor supports Linux, macOS, and Windows");
 
 mod engine;
 pub mod contract;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod linux_process;
 #[cfg(windows)]
 pub mod windows;
@@ -19,12 +19,12 @@ use engine::Engine;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fs::{self, File, TryLockError};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::net::UnixListener as Listener;
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -206,7 +206,7 @@ pub fn read_redacted_engine_log_tail(data_dir: &Path) -> Vec<String> {
     if sym_meta.is_symlink() || !sym_meta.is_file() {
         return Vec::new();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&log_path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
@@ -225,7 +225,7 @@ pub fn read_redacted_engine_log_tail(data_dir: &Path) -> Vec<String> {
         }
         file
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let mut file = match File::open(&log_path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
@@ -291,13 +291,17 @@ impl Config {
     }
     pub fn ipc_dir(&self) -> PathBuf { self.data_dir.join("ipc") }
     pub fn socket_path(&self) -> PathBuf {
-        #[cfg(target_os = "linux")] { self.ipc_dir().join("control.sock") }
+        #[cfg(unix)] { self.ipc_dir().join("control.sock") }
         #[cfg(windows)] { windows::pipe_path(&self.data_dir) }
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum UiEvent { Activate, Stopped }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    Activate,
+    Stopped,
+    EngineChanged(&'static str),
+}
 
 pub struct Owner {
     _lock: File,
@@ -312,7 +316,7 @@ impl Owner {
     pub fn start(config: Config) -> io::Result<Option<Self>> {
         fs::create_dir_all(&config.data_dir)?;
         let ipc = config.ipc_dir();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let lock = {
             match fs::create_dir(&ipc) {
                 Ok(()) => fs::set_permissions(&ipc, fs::Permissions::from_mode(0o700))?,
@@ -334,14 +338,15 @@ impl Owner {
             Err(TryLockError::Error(error)) => return Err(error),
         }
         let socket = config.socket_path();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if socket.exists() { fs::remove_file(&socket)?; }
         let listener = Listener::bind(&socket)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
             // Orphaned descendants become reappable children of this Linux owner.
+            #[cfg(target_os = "linux")]
             if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } == -1 { return Err(io::Error::last_os_error()); }
         }
         Ok(Some(Self { _lock: lock, config, listener, engine: Engine::new(), stop: Arc::new(AtomicBool::new(false)), last_browser_handshake: None }))
@@ -349,9 +354,26 @@ impl Owner {
 
     pub fn stop_handle(&self) -> Arc<AtomicBool> { self.stop.clone() }
 
-    pub fn run(mut self, notify: impl Fn(UiEvent)) {
+    pub fn run(mut self, notify: impl Fn(UiEvent) + Send + Sync + 'static) {
+        let notify = Arc::new(notify);
+        {
+            let notify_engine = Arc::clone(&notify);
+            self.engine.set_change_listener(Arc::new(move |topic| {
+                notify_engine(UiEvent::EngineChanged(topic));
+            }));
+        }
+        let mut external_active = false;
+        let mut last_external_push = std::time::Instant::now();
         while !self.stop.load(Ordering::Acquire) {
             self.engine.tick(&self.config);
+            if !self.engine.is_embedded()
+                && self.engine.state == "ready"
+                && external_active
+                && last_external_push.elapsed() >= Duration::from_millis(650)
+            {
+                last_external_push = std::time::Instant::now();
+                notify(UiEvent::EngineChanged("downloads"));
+            }
             match self.listener.accept() {
                 Ok((mut connection, _)) => {
                     let result = (|| -> io::Result<()> {
@@ -366,6 +388,7 @@ impl Owner {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .ok()
                                 .map(|d| d.as_secs());
+                            notify(UiEvent::EngineChanged("handshake"));
                         }
                         let handshake_ts = self.last_browser_handshake;
                         let with_handshake = |mut data: serde_json::Value| {
@@ -506,7 +529,30 @@ impl Owner {
                             protocol::failure(Some(&request.id), "APP_INCOMPATIBLE")
                         } else {
                             match self.engine.request(&request.op, &request.params, &self.config.data_dir) {
-                                Ok(data) => protocol::success(&request, if request.op == "status" { with_handshake(data) } else { data }),
+                                Ok(data) => {
+                                    if request.op == "status" {
+                                        if let Some(active) = data.get("downloads_active").and_then(serde_json::Value::as_bool) {
+                                            external_active = active;
+                                        }
+                                    } else if request.op == "v1.request" && !self.engine.is_embedded() {
+                                        if let Some(op_name) = request.params.get("operation").and_then(serde_json::Value::as_str) {
+                                            match op_name {
+                                                "downloads.enqueue" | "downloads.action" | "downloads.authenticate" | "downloads.clear_history" => {
+                                                    if op_name == "downloads.enqueue" {
+                                                        external_active = true;
+                                                        last_external_push = std::time::Instant::now();
+                                                    }
+                                                    notify(UiEvent::EngineChanged("downloads"));
+                                                }
+                                                "settings.patch" => {
+                                                    notify(UiEvent::EngineChanged("settings"));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    protocol::success(&request, if request.op == "status" { with_handshake(data) } else { data })
+                                }
                                 Err(_) => protocol::failure(Some(&request.id), "ENGINE_UNAVAILABLE"),
                             }
                         };
@@ -520,7 +566,7 @@ impl Owner {
             }
         }
         self.engine = Engine::new(); // Drop and reap the owned group before releasing the lock.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let _ = fs::remove_file(self.config.socket_path());
         drop(self.listener);
         drop(self._lock);
@@ -566,10 +612,11 @@ mod tests {
         assert!(tail[0].contains("[redacted URL]") && tail[0].contains("Bearer [redacted]") && tail[0].contains("token=[redacted]"));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn embedded_rust_engine_serves_v1_and_tracks_browser_handshake() {
-        let root = std::env::temp_dir().join(format!("vidgrab-embedded-rust-{}", std::process::id()));
+        let base = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let root = base.join(format!("vg-emb-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let data_dir = root.join("data");
         let download_dir = root.join("downloads");
@@ -584,7 +631,15 @@ mod tests {
         };
         let owner = Owner::start(config.clone()).unwrap().expect("owner acquired");
         let stop = owner.stop_handle();
-        let handle = std::thread::spawn(move || owner.run(|_| {}));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let handle = std::thread::spawn(move || {
+            owner.run(move |ev| {
+                if let Ok(mut list) = events_sink.lock() {
+                    list.push(ev);
+                }
+            });
+        });
 
         // Wait briefly for in-process Rust engine to reach ready state (usually <10ms).
         let mut ready = false;
@@ -637,6 +692,10 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         handle.join().unwrap();
+        let recorded = events.lock().unwrap();
+        assert!(recorded.contains(&UiEvent::EngineChanged("status")), "Expected status push event: {recorded:?}");
+        assert!(recorded.contains(&UiEvent::EngineChanged("handshake")), "Expected handshake push event: {recorded:?}");
+        assert!(recorded.contains(&UiEvent::Stopped));
         let _ = fs::remove_dir_all(&root);
     }
 }

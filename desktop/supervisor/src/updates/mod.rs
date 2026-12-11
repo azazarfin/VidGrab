@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
@@ -54,12 +54,24 @@ const DEFAULT_PUBLIC_KEY_HEX: &str = configured_or_default(
     "6ee71cdd58c6f7bd787f9383eb0db61ed3157e0290ed1ed30370ab41b121561e",
 );
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PLATFORM_DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-linux-x86_64.json";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const PLATFORM_DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-linux-aarch64.json";
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 const PLATFORM_DEFAULT_MANIFEST_URL: &str =
     "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-linux-x86_64.json";
 #[cfg(windows)]
 const PLATFORM_DEFAULT_MANIFEST_URL: &str =
     "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-windows-x64.json";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PLATFORM_DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-macos-arm64.json";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const PLATFORM_DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/azazarfin/VidGrab/releases/latest/download/vidgrab-update-manifest-macos-x64.json";
 
 const DEFAULT_MANIFEST_URL: &str = configured_or_default(
     option_env!("VIDGRAB_UPDATE_MANIFEST_URL"),
@@ -67,10 +79,18 @@ const DEFAULT_MANIFEST_URL: &str = configured_or_default(
 );
 
 pub fn current_platform() -> &'static str {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     { "linux-x86_64" }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { "linux-aarch64" }
+    #[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    { "linux-other" }
     #[cfg(windows)]
     { "windows-x64" }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    { "macos-arm64" }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    { "macos-x64" }
 }
 
 pub fn engine_executable_name() -> &'static str {
@@ -195,14 +215,14 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
             if !meta.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Expected directory"));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if meta.uid() != unsafe { libc::geteuid() } {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Update directory owned by another user"));
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         Err(err) => return Err(err),
@@ -219,14 +239,14 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let tmp = path.with_extension(format!("{:016x}.tmp", u64::from_ne_bytes(nonce)));
     let res = (|| -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -638,7 +658,7 @@ fn run_engine_self_check(engine_path: &Path) -> Result<Value, String> {
 fn copy_file_streaming_private(
     src: &Path,
     dst: &Path,
-    #[cfg(target_os = "linux")] exec: bool,
+    #[cfg(unix)] exec: bool,
 ) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         ensure_private_dir(parent)?;
@@ -649,24 +669,24 @@ fn copy_file_streaming_private(
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let tmp = dst.with_extension(format!("{:016x}.tmp", u64::from_ne_bytes(nonce)));
     let res = (|| -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut reader = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(src)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let mut reader = File::open(src)?;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let perm = if exec { 0o755 } else { 0o644 };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut writer = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(perm)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let mut writer = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
 
         let mut buf = [0u8; 65_536];
@@ -678,7 +698,7 @@ fn copy_file_streaming_private(
             writer.write_all(&buf[..n])?;
         }
         writer.sync_all()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         fs::set_permissions(&tmp, fs::Permissions::from_mode(perm))?;
         fs::rename(&tmp, dst)?;
         Ok(())
@@ -700,12 +720,12 @@ fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> io::Result<()> {
         if ft.is_dir() {
             copy_dir_recursive_safe(&s, &d)?;
         } else if ft.is_file() {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let exec = (entry.metadata()?.permissions().mode() & 0o111) != 0;
             copy_file_streaming_private(
                 &s,
                 &d,
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 exec,
             )?;
         }

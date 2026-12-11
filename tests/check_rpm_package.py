@@ -90,7 +90,7 @@ def parse_version(text):
     return tuple(int(part) for part in text.split("."))
 
 
-def check(artifact, *, max_glibc=None):
+def check(artifact, *, max_glibc=None, expected_arch=None):
     artifact = artifact.resolve(strict=True)
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="vidgrab-rpm-check-") as scratch:
@@ -133,7 +133,8 @@ def check(artifact, *, max_glibc=None):
         assert len(meta_lines) == 5, f"Unexpected RPM metadata output: {meta_lines}"
         pkg_name, pkg_version, pkg_license, pkg_arch, payload_compressor = meta_lines
         assert pkg_license == "MIT", f"Expected MIT RPM license, got {pkg_license!r}"
-        assert pkg_arch == "x86_64", f"Expected x86_64 RPM arch, got {pkg_arch!r}"
+        want_arch = expected_arch or (platform.machine() if platform.machine() in ("x86_64", "aarch64") else "x86_64")
+        assert pkg_arch == want_arch, f"Expected {want_arch} RPM arch, got {pkg_arch!r}"
 
         requires = [
             line.strip()
@@ -268,13 +269,14 @@ def check(artifact, *, max_glibc=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rpm", type=Path, required=True)
+    parser.add_argument("--arch", choices=("x86_64", "aarch64"), help="Expected RPM architecture (defaults to host machine)")
     parser.add_argument("--max-glibc", help="Maximum permitted GLIBC symbol version (e.g. 2.39)")
     parser.add_argument("--report", type=Path)
     arguments = parser.parse_args()
     for tool in ("rpm", "rpm2archive", "tar", "readelf"):
         if shutil.which(tool) is None:
             parser.error(f"Missing development check tool: {tool}")
-    receipt = check(arguments.rpm, max_glibc=arguments.max_glibc)
+    receipt = check(arguments.rpm, max_glibc=arguments.max_glibc, expected_arch=arguments.arch)
     output = json.dumps(receipt, indent=2) + "\n"
     if arguments.report:
         with arguments.report.open("x") as file:

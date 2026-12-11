@@ -2,8 +2,10 @@
 
 use crate::auth::AuthContext;
 use crate::components::MediaTools;
+use crate::dash::{download_dash_stream, is_dash_url, mpd_to_probe_formats, parse_mpd};
 use crate::db::SettingsValues;
 use crate::hls::{download_hls_stream, parse_m3u8, ParsedPlaylist};
+use crate::playlist::{parse_json_playlist, parse_m3u_playlist};
 use crate::sanitizer::allocate_output_path;
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -123,11 +125,11 @@ fn infer_title_and_ext(url: &str, content_type: Option<&str>, content_dispositio
         let lower_ext = ext.to_ascii_lowercase();
         if matches!(
             lower_ext.as_str(),
-            "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "m4a" | "wav" | "flac" | "opus" | "ogg" | "ts" | "m3u8"
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "m4a" | "wav" | "flac" | "opus" | "ogg" | "ts" | "m3u8" | "mpd"
         ) {
             return (
                 if stem.is_empty() { "video".to_owned() } else { stem.to_owned() },
-                if lower_ext == "m3u8" { "mp4".to_owned() } else { lower_ext },
+                if lower_ext == "m3u8" || lower_ext == "mpd" { "mp4".to_owned() } else { lower_ext },
             );
         }
     }
@@ -216,7 +218,42 @@ pub async fn probe_media(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
-        // Native HLS playlist probe!
+        // Native DASH (.mpd) manifest probe!
+        if is_dash_url(url, content_type.as_deref()) {
+            let mut req = client.get(url);
+            if let Some(ctx) = auth {
+                req = req.headers(ctx.build_headers_for_url(url));
+            }
+            let body = req
+                .send()
+                .await
+                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?
+                .text()
+                .await
+                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
+            let (title, _) = infer_title_and_ext(url, content_type.as_deref(), content_disp.as_deref());
+            let parsed = parse_mpd(url, &body)?;
+            let formats = mpd_to_probe_formats(&parsed, format_limit);
+            let count = formats.len();
+            return Ok(json!({
+                "probe_id": format!("rust-probe-{}", uuid::Uuid::new_v4()),
+                "url": url,
+                "title": title,
+                "thumbnail": null,
+                "duration": parsed.duration_secs,
+                "uploader": Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)),
+                "is_playlist": false,
+                "entries": null,
+                "formats": formats,
+                "subtitles": null,
+                "format_count": count,
+                "entry_count": 0,
+                "formats_truncated": false,
+                "entries_truncated": false,
+            }));
+        }
+
+        // Native HLS playlist (or non-HLS multi-item M3U playlist) probe!
         if is_hls_url(url, content_type.as_deref()) {
             let mut req = client.get(url);
             if let Some(ctx) = auth {
@@ -230,6 +267,39 @@ pub async fn probe_media(
                 .await
                 .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
             let (title, _) = infer_title_and_ext(url, content_type.as_deref(), content_disp.as_deref());
+            if let Some(m3u_pl) = parse_m3u_playlist(url, &body) {
+                let total_entries = m3u_pl.entries.len();
+                let entries: Vec<Value> = m3u_pl
+                    .entries
+                    .into_iter()
+                    .take(entry_limit)
+                    .map(|e| {
+                        json!({
+                            "id": format!("entry-{}", e.position),
+                            "title": e.title.unwrap_or_else(|| format!("Item {}", e.position)),
+                            "duration": e.duration,
+                            "thumbnail": e.thumbnail_url,
+                            "url": e.url,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "probe_id": format!("rust-probe-{}", uuid::Uuid::new_v4()),
+                    "url": url,
+                    "title": m3u_pl.title.unwrap_or(title),
+                    "thumbnail": null,
+                    "duration": null,
+                    "uploader": m3u_pl.uploader,
+                    "is_playlist": true,
+                    "entries": entries,
+                    "formats": null,
+                    "subtitles": null,
+                    "format_count": 0,
+                    "entry_count": total_entries,
+                    "formats_truncated": false,
+                    "entries_truncated": total_entries > entry_limit,
+                }));
+            }
             let parsed = parse_m3u8(url, &body)?;
             let mut formats = Vec::new();
             let mut duration: Option<f64> = None;
@@ -285,6 +355,55 @@ pub async fn probe_media(
             }));
         }
 
+        // Native JSON playlist probe (e.g. CDN/API playlist manifests).
+        if content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        {
+            let mut req = client.get(url);
+            if let Some(ctx) = auth {
+                req = req.headers(ctx.build_headers_for_url(url));
+            }
+            if let Ok(resp_body) = req.send().await {
+                if let Ok(text) = resp_body.text().await {
+                    if let Some(pl) = parse_json_playlist(url, &text) {
+                        let total_entries = pl.entries.len();
+                        let entries: Vec<Value> = pl
+                            .entries
+                            .into_iter()
+                            .take(entry_limit)
+                            .map(|e| {
+                                json!({
+                                    "id": format!("entry-{}", e.position),
+                                    "title": e.title.unwrap_or_else(|| format!("Item {}", e.position)),
+                                    "duration": e.duration,
+                                    "thumbnail": e.thumbnail_url,
+                                    "url": e.url,
+                                })
+                            })
+                            .collect();
+                        let (fallback_title, _) = infer_title_and_ext(url, content_type.as_deref(), content_disp.as_deref());
+                        return Ok(json!({
+                            "probe_id": format!("rust-probe-{}", uuid::Uuid::new_v4()),
+                            "url": url,
+                            "title": pl.title.unwrap_or(fallback_title),
+                            "thumbnail": null,
+                            "duration": null,
+                            "uploader": pl.uploader.or_else(|| Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned))),
+                            "is_playlist": true,
+                            "entries": entries,
+                            "formats": null,
+                            "subtitles": null,
+                            "format_count": 0,
+                            "entry_count": total_entries,
+                            "formats_truncated": false,
+                            "entries_truncated": total_entries > entry_limit,
+                        }));
+                    }
+                }
+            }
+        }
+
         // Direct downloadable media (video/*, audio/*, application/octet-stream).
         let is_direct = content_type.as_deref().is_some_and(|ct| {
             let ct = ct.to_ascii_lowercase();
@@ -330,7 +449,7 @@ pub async fn probe_media(
 
     Err(DownloadError::permanent(
         "UNSUPPORTED_MEDIA",
-        "URL is not a direct video/HLS stream and yt-dlp is not installed",
+        "URL is not a direct video/HLS/DASH stream and yt-dlp is not installed",
     ))
 }
 
@@ -1029,7 +1148,32 @@ pub async fn execute_download(
         .await;
     }
 
-    // 2. Native Pure-Rust HLS (.m3u8) stream!
+    // 2. Native Pure-Rust DASH (.mpd) stream!
+    if is_dash_url(url, None) {
+        let fallback_title = title
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| infer_title_and_ext(url, None, None).0);
+        return download_dash_stream(
+            client,
+            url,
+            if format_id.starts_with("dash-") { Some(format_id) } else { None },
+            auth,
+            &output_dir,
+            temp_dir,
+            &fallback_title,
+            settings.transliterate_bangla_filenames,
+            settings.download_threads.clamp(1, 16) as usize,
+            tools.ffmpeg.as_deref(),
+            audio_only,
+            audio_format,
+            cancelled,
+            progress_cb,
+        )
+        .await;
+    }
+
+    // 3. Native Pure-Rust HLS (.m3u8) stream!
     if is_hls_url(url, None) {
         let fallback_title = title
             .filter(|t| !t.trim().is_empty())
@@ -1069,6 +1213,30 @@ pub async fn execute_download(
             None
         }
     });
+
+    if is_dash_url(url, content_type.as_deref()) {
+        let fallback_title = title
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| infer_title_and_ext(url, content_type.as_deref(), None).0);
+        return download_dash_stream(
+            client,
+            url,
+            if format_id.starts_with("dash-") { Some(format_id) } else { None },
+            auth,
+            &output_dir,
+            temp_dir,
+            &fallback_title,
+            settings.transliterate_bangla_filenames,
+            settings.download_threads.clamp(1, 16) as usize,
+            tools.ffmpeg.as_deref(),
+            audio_only,
+            audio_format,
+            cancelled,
+            progress_cb,
+        )
+        .await;
+    }
 
     if is_hls_url(url, content_type.as_deref()) {
         let fallback_title = title

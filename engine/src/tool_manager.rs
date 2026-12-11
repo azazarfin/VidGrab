@@ -86,8 +86,10 @@ fn current_platform_label() -> &'static str {
         "linux-aarch64"
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "windows-x64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "macos-arm64"
     } else if cfg!(target_os = "macos") {
-        "macos"
+        "macos-x64"
     } else {
         "other"
     }

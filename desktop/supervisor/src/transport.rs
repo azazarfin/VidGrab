@@ -2,9 +2,9 @@ use crate::{protocol, Config};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use crate::windows::Pipe as UnixStream;
@@ -26,6 +26,18 @@ pub fn same_user(stream: &UnixStream) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(credentials.uid == unsafe { libc::geteuid() })
+}
+
+#[cfg(target_os = "macos")]
+pub fn same_user(stream: &UnixStream) -> io::Result<bool> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // getpeereid queries LOCAL_PEERCRED from the Darwin kernel for Unix domain sockets.
+    let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid == unsafe { libc::geteuid() })
 }
 
 pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(4);
@@ -206,11 +218,12 @@ mod tests {
         assert_eq!(succeeded.unwrap()["error"]["code"], "UNSUPPORTED_MEDIA");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn slow_probe_ipc_survives_extended_timeout_after_short_timeout_fails() {
         use std::os::unix::net::UnixListener;
-        let socket_path = std::env::temp_dir().join(format!("vidgrab-probe-ipc-{}.sock", std::process::id()));
+        let base = if cfg!(target_os = "macos") { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let socket_path = base.join(format!("vg-ipc-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).unwrap();
         let probe_request = protocol::Request {

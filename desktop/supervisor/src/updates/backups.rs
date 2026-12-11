@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -66,14 +66,14 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
             if !meta.is_dir() {
                 return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Expected directory in backups"));
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if meta.uid() != unsafe { libc::geteuid() } {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Backup directory owned by another user"));
             }
         }
         None => {
             fs::create_dir_all(path)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
     }
@@ -89,7 +89,7 @@ fn copy_and_hash_safe(src: &Path, dst: &Path) -> io::Result<Option<BackupFileEnt
     }
     check_no_symlink_or_reparse(dst)?;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut reader = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src)?;
     #[cfg(windows)]
     let mut reader = {
@@ -100,17 +100,17 @@ fn copy_and_hash_safe(src: &Path, dst: &Path) -> io::Result<Option<BackupFileEnt
         }
         f
     };
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let mut reader = OpenOptions::new().read(true).open(src)?;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
 
     let mut hasher = Sha256::new();
@@ -180,9 +180,9 @@ pub fn create_pre_update_backup(data_dir: &Path, from_version: &str, to_version:
         };
         let manifest_path = snapshot_dir.join("backup.json");
         let manifest_bytes = serde_json::to_vec_pretty(&record).map_err(io::Error::other)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut mf = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&manifest_path)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let mut mf = OpenOptions::new().write(true).create_new(true).open(&manifest_path)?;
         mf.write_all(&manifest_bytes)?;
         mf.sync_all()?;
@@ -296,7 +296,7 @@ mod tests {
         let _ = fs::remove_dir_all(&data_dir);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn refuses_symlinked_database_before_backup() {
         let root = std::env::temp_dir().join(format!("vidgrab-backup-sym-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

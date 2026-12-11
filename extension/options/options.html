@@ -11,16 +11,11 @@
     <header class="page-header">
       <div class="brand-block">
         <div class="brand">
-          <svg class="logo-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-            <path d="M12 2L2 7L12 12L22 7L12 2Z" fill="url(#logo-grad)" />
-            <path d="M2 17L12 22L22 17" stroke="url(#logo-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M2 12L12 17L22 12" stroke="url(#logo-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-            <defs>
-              <linearGradient id="logo-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-                <stop stop-color="#a29bfe" />
-                <stop offset="1" stop-color="#6c5ce7" />
-              </linearGradient>
-            </defs>
+          <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+            <path d="M12 7v8"></path>
+            <path d="M8.5 11.5L12 15l3.5-3.5"></path>
+            <path d="M8 17h8"></path>
           </svg>
           <div>
             <h1>VidGrab Browser Settings</h1>
@@ -64,23 +59,23 @@
         <dl class="defaults-grid" id="defaults-summary-grid">
           <div class="summary-item">
             <dt>Save folder</dt>
-            <dd id="summary-download-dir">Connecting to VidGrab…</dd>
+            <dd id="summary-download-dir" class="mono-value">Connecting to VidGrab…</dd>
           </div>
           <div class="summary-item">
             <dt>Default format</dt>
-            <dd id="summary-default-format">—</dd>
+            <dd id="summary-default-format" class="mono-value">—</dd>
           </div>
           <div class="summary-item">
             <dt>Default quality</dt>
-            <dd id="summary-default-quality">—</dd>
+            <dd id="summary-default-quality" class="tabular">—</dd>
           </div>
           <div class="summary-item">
             <dt>Max concurrent downloads</dt>
-            <dd id="summary-max-concurrent">—</dd>
+            <dd id="summary-max-concurrent" class="tabular">—</dd>
           </div>
           <div class="summary-item">
             <dt>Filename template</dt>
-            <dd id="summary-filename-template">—</dd>
+            <dd id="summary-filename-template" class="mono-value">—</dd>
           </div>
           <div class="summary-item">
             <dt>Bangla filenames</dt>
@@ -88,7 +83,7 @@
           </div>
           <div class="summary-item">
             <dt>yt-dlp engine version</dt>
-            <dd id="ytdlp-version-status">Checking…</dd>
+            <dd id="ytdlp-version-status" class="tabular">Checking…</dd>
           </div>
         </dl>
       </section>
@@ -116,7 +111,7 @@
         <div class="switch-row">
           <div class="switch-text">
             <label for="chk-request-observation" class="switch-title">Observe media requests</label>
-            <span class="switch-desc">Find media and HLS/DASH manifest URLs from browser request metadata. This optional permission reads content types; it does not read response bodies or share cookies.</span>
+            <span class="switch-desc">Find media and HLS/DASH manifest URLs from browser request metadata and capture volatile Bearer/Origin headers in memory (5 min TTL, never written to storage).</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="chk-request-observation">

@@ -87,7 +87,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
           if (message.job_id !== null && message.job_id !== undefined && (typeof message.job_id !== 'string' || message.job_id.length > 256)) {
             throw { code: 'BAD_REQUEST', message: 'Invalid download identity' };
           }
-          respond({ ok: true, data: await api.prepareAuth(message.url, message.job_id || null, message.fresh === true, message.candidate_id ?? null) });
+          respond({ ok: true, data: await api.prepareAuth(message.url, message.job_id || null, message.fresh === true, message.candidate_id ?? null, message.custom_auth ?? null) });
+        } else if (message.type === 'companion.captured_headers') {
+          const tabId = Number.isInteger(message.tab_id) ? message.tab_id : null;
+          const frameId = Number.isInteger(message.frame_id) ? message.frame_id : 0;
+          const url = typeof message.url === 'string' ? message.url : '';
+          const captured = tabId !== null && url
+            ? self.vidGrabObservation?.getCapturedHeaders?.(tabId, frameId, url) || null
+            : null;
+          respond({ ok: true, data: captured || { headers: {}, referer: null } });
         } else if (message.type === 'companion.pending') respond({ ok: true, data: await api.getPending() });
         else if (message.type === 'companion.dismiss') {
           await api.dismissPending(message.key);
@@ -124,7 +132,7 @@ let observedJobs = new Map();
 api.addEventListener('snapshot', event => {
   const snapshot = event.detail.snapshot;
   chrome.action.setBadgeText({ text: snapshot.counts.unfinished ? String(snapshot.counts.unfinished) : '' });
-  chrome.action.setBadgeBackgroundColor({ color: '#7C6BF0' });
+  chrome.action.setBadgeBackgroundColor({ color: '#4f59d9' });
   if (observedInstance === snapshot.instance_id) {
     for (const job of snapshot.jobs) {
       const previous = observedJobs.get(job.id);

@@ -1,8 +1,8 @@
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use vidgrab_supervisor::{installation::HostConfig, protocol, transport};
@@ -17,19 +17,19 @@ fn bridge(config: &HostConfig, path: &PathBuf, request: &protocol::Request) -> s
     let connected = match transport::call_socket(&config.socket_path(), &handshake) {
         Ok(response) => Some(response),
         Err(_) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             let mut command = Command::new(config.app());
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             command.arg(config.launch_arg()).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             // A new POSIX session keeps browser-owned process-group termination separate.
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             unsafe {
                 command.pre_exec(|| {
                     if libc::setsid() == -1 { return Err(io::Error::last_os_error()); }
                     Ok(())
                 });
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if command.spawn().is_err() { return protocol::failure(Some(&request.id), "APP_MISSING"); }
             #[cfg(windows)]
             if let Err(error) = vidgrab_supervisor::windows::activate(config.app(), config.launch_arg(), path) {
@@ -105,11 +105,12 @@ mod tests {
     use serde_json::json;
     use vidgrab_supervisor::installation::{CHROME_ORIGIN, FIREFOX_ID};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn an_old_engine_is_rejected_before_forwarding_a_versioned_mutation() {
         use std::os::unix::net::UnixListener;
-        let root = std::env::temp_dir().join(format!("vidgrab-v1-old-engine-{}", std::process::id()));
+        let base = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let root = base.join(format!("vg-old-{}", std::process::id()));
         std::fs::create_dir_all(root.join("state/ipc")).unwrap();
         let config: HostConfig = serde_json::from_value(json!({
             "app":root.join("must-not-launch"),"engine":root.join("missing-engine"),"data_dir":root.join("state"),
@@ -197,7 +198,7 @@ mod tests {
             "app":root.join("missing-app"), "data_dir":root.join("state"), "download_dir":root.join("media"),
             "chrome_origin":CHROME_ORIGIN, "firefox_id":FIREFOX_ID})).unwrap();
         let preference = root.join("browser-connection.json");
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         std::fs::write(&preference, br#"{"connection_version":1,"enabled":false}"#).unwrap();
         #[cfg(windows)]
         {

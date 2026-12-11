@@ -2,17 +2,37 @@
 
 import argparse
 from pathlib import Path
+import platform
 import shutil
 import tempfile
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-gnu"
+LINUX_ARM64_TARGET = "aarch64-unknown-linux-gnu"
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+MACOS_ARM64_TARGET = "aarch64-apple-darwin"
+MACOS_X64_TARGET = "x86_64-apple-darwin"
+SUPPORTED_TARGETS = (
+    TARGET,
+    LINUX_ARM64_TARGET,
+    WINDOWS_TARGET,
+    MACOS_ARM64_TARGET,
+    MACOS_X64_TARGET,
+)
+
+
+def default_target() -> str:
+    machine = platform.machine().lower()
+    if sys.platform == "win32":
+        return WINDOWS_TARGET
+    if sys.platform == "darwin":
+        return MACOS_ARM64_TARGET if machine in ("arm64", "aarch64") else MACOS_X64_TARGET
+    return LINUX_ARM64_TARGET if machine in ("aarch64", "arm64") else TARGET
 
 
 def prepare(bundle, tauri_dir, *, target=TARGET):
-    if target not in (TARGET, WINDOWS_TARGET):
+    if target not in SUPPORTED_TARGETS:
         raise ValueError("Unsupported native bundle target")
     suffix = ".exe" if target == WINDOWS_TARGET else ""
     bundle = Path(bundle).resolve()
@@ -76,7 +96,7 @@ def prepare(bundle, tauri_dir, *, target=TARGET):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--target", choices=(TARGET, WINDOWS_TARGET), default=WINDOWS_TARGET if sys.platform == "win32" else TARGET)
+    parser.add_argument("--target", choices=SUPPORTED_TARGETS, default=default_target())
     arguments = parser.parse_args()
     try:
         prepare(arguments.bundle, ROOT / "desktop" / "src-tauri", target=arguments.target)

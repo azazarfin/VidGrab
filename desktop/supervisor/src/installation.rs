@@ -1,6 +1,9 @@
 //! Per-user package discovery and browser connection state.
 #[cfg(target_os = "linux")]
 pub mod application;
+#[cfg(target_os = "macos")]
+#[path = "installation/macos_application.rs"]
+pub mod application;
 pub mod autostart;
 #[cfg(windows)]
 #[path = "installation/windows_application.rs"]
@@ -9,12 +12,12 @@ use crate::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::fs::OpenOptions;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::fs::DirBuilder;
 use std::io::{self, Write};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -60,6 +63,17 @@ impl UserDirs {
                 .ok_or_else(|| invalid_data("HOME must select a user directory"))?);
             Self { data_home: std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")),
                 config_home: std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config")), home }
+        };
+        #[cfg(target_os = "macos")]
+        let dirs = {
+            let home = PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid_data("HOME must select a user directory"))?);
+            let app_support = home.join("Library/Application Support");
+            Self {
+                data_home: std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| app_support.clone()),
+                config_home: std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or(app_support),
+                home,
+            }
         };
         validate_dirs(&dirs)?;
         Ok(dirs)
@@ -152,7 +166,7 @@ fn check_bridge(dirs: &UserDirs) -> io::Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(&bridge) {
         #[cfg(windows)]
         let _ = &metadata;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o777 != 0o700 {
             return Err(permission_denied("The native bridge directory must be private and owned by this user"));
         }
@@ -193,7 +207,7 @@ fn write_bridge(layout: &Layout, dirs: &UserDirs, config: &InstalledConfig) -> i
     #[cfg(windows)]
     let replace_native = !native.exists() || fs::read(&native)? != bytes
         || !crate::windows::is_private(&native)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let replace_native = true;
     if replace_native { atomic_write(&native, &bytes, 0o700)?; }
     atomic_write(&dirs.config_path(), &json_bytes(config)?, 0o600)
@@ -396,6 +410,86 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.home.join(".librewolf"),
             manifest_path: dirs.home.join(".librewolf/native-messaging-hosts").join(&file),
             binaries: &["librewolf"],
+        },
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
+    let app_support = dirs.home.join("Library/Application Support");
+    let host_json = format!("{HOST_NAME}.json");
+    vec![
+        BrowserSpec {
+            id: "chrome",
+            name: "Google Chrome",
+            firefox: false,
+            sandboxed: None,
+            config_root: app_support.join("Google/Chrome"),
+            manifest_path: app_support.join("Google/Chrome/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "brave",
+            name: "Brave Browser",
+            firefox: false,
+            sandboxed: None,
+            config_root: app_support.join("BraveSoftware/Brave-Browser"),
+            manifest_path: app_support.join("BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "edge",
+            name: "Microsoft Edge",
+            firefox: false,
+            sandboxed: None,
+            config_root: app_support.join("Microsoft Edge"),
+            manifest_path: app_support.join("Microsoft Edge/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            firefox: false,
+            sandboxed: None,
+            config_root: app_support.join("Chromium"),
+            manifest_path: app_support.join("Chromium/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "vivaldi",
+            name: "Vivaldi",
+            firefox: false,
+            sandboxed: None,
+            config_root: app_support.join("Vivaldi"),
+            manifest_path: app_support.join("Vivaldi/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "firefox",
+            name: "Mozilla Firefox",
+            firefox: true,
+            sandboxed: None,
+            config_root: app_support.join("Firefox"),
+            manifest_path: app_support.join("Mozilla/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "zen",
+            name: "Zen Browser",
+            firefox: true,
+            sandboxed: None,
+            config_root: app_support.join("zen"),
+            manifest_path: app_support.join("Mozilla/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "librewolf",
+            name: "LibreWolf",
+            firefox: true,
+            sandboxed: None,
+            config_root: app_support.join("LibreWolf"),
+            manifest_path: app_support.join("LibreWolf/NativeMessagingHosts").join(&host_json),
+            binaries: &[],
         },
     ]
 }
@@ -627,7 +721,7 @@ impl HostConfig {
         match self {
             Self::Staged(config) => config.socket_path(),
             Self::Packaged(config) => {
-                #[cfg(target_os = "linux")] { config.data_dir.join("ipc/control.sock") }
+                #[cfg(unix)] { config.data_dir.join("ipc/control.sock") }
                 #[cfg(windows)] { crate::windows::pipe_path(&config.data_dir) }
             }
         }
@@ -659,7 +753,7 @@ fn permission_denied(message: &str) -> io::Error { io::Error::new(io::ErrorKind:
 fn executable_file(path: &Path) -> io::Result<()> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() { return Err(invalid_data("Missing executable package component")); }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if metadata.permissions().mode() & 0o111 == 0 { return Err(invalid_data("Missing executable package component")); }
     Ok(())
 }
@@ -667,11 +761,25 @@ fn validate_dirs(dirs: &UserDirs) -> io::Result<()> {
     for path in [&dirs.home, &dirs.data_home, &dirs.config_home] { absolute(path)?; check_directory(path)?; }
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn check_directory(path: &Path) -> io::Result<()> {
     for directory in path.ancestors() {
         match fs::symlink_metadata(directory) {
-            Ok(metadata) if metadata.is_symlink() || !metadata.is_dir() => return Err(permission_denied("Registration directories must not be symlinks or files")),
+            Ok(metadata) if metadata.is_symlink() => {
+                #[cfg(target_os = "macos")]
+                {
+                    let is_system_link = matches!(
+                        directory.to_str(),
+                        Some("/var" | "/tmp" | "/etc")
+                    ) && metadata.uid() == 0
+                        && fs::metadata(directory).is_ok_and(|target| target.is_dir());
+                    if is_system_link {
+                        continue;
+                    }
+                }
+                return Err(permission_denied("Registration directories must not be symlinks or files"));
+            }
+            Ok(metadata) if !metadata.is_dir() => return Err(permission_denied("Registration directories must not be symlinks or files")),
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
@@ -686,7 +794,7 @@ fn check_destination(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.is_file() { return Err(permission_denied("Registration files must be regular files owned by this user")); }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if metadata.uid() != unsafe { libc::geteuid() } { return Err(permission_denied("Registration files must be regular files owned by this user")); }
             #[cfg(windows)]
             crate::windows::check_owned(path)?;
@@ -696,7 +804,7 @@ fn check_destination(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn private_directory(path: &Path) -> io::Result<()> { DirBuilder::new().recursive(true).mode(0o700).create(path) }
 #[cfg(windows)]
 fn private_directory(path: &Path) -> io::Result<()> { crate::windows::private_directory(path) }
@@ -704,6 +812,12 @@ fn private_directory(path: &Path) -> io::Result<()> { crate::windows::private_di
 fn manifests(dirs: &UserDirs) -> [(PathBuf, bool); 2] {
     [(dirs.config_home.join("google-chrome/NativeMessagingHosts").join(format!("{HOST_NAME}.json")), false),
         (dirs.home.join(".mozilla/native-messaging-hosts").join(format!("{HOST_NAME}.json")), true)]
+}
+#[cfg(target_os = "macos")]
+fn manifests(dirs: &UserDirs) -> [(PathBuf, bool); 2] {
+    let app_support = dirs.home.join("Library/Application Support");
+    [(app_support.join("Google/Chrome/NativeMessagingHosts").join(format!("{HOST_NAME}.json")), false),
+        (app_support.join("Mozilla/NativeMessagingHosts").join(format!("{HOST_NAME}.json")), true)]
 }
 #[cfg(windows)]
 fn manifests(dirs: &UserDirs) -> [(PathBuf, bool); 2] {
@@ -752,20 +866,20 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let temporary = path.with_extension(format!("{:016x}.tmp", u64::from_ne_bytes(nonce)));
     let result = (|| {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut options = OpenOptions::new();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         options.write(true).create_new(true);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         options.mode(mode).custom_flags(libc::O_NOFOLLOW);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut file = options.open(&temporary)?;
         #[cfg(windows)]
         let mut file = { let _ = mode; crate::windows::create_private_file(&temporary)? };
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(target_os = "linux")] { fs::rename(&temporary, path) }
+        #[cfg(unix)] { fs::rename(&temporary, path) }
         #[cfg(windows)] { crate::windows::replace(&temporary, path) }
     })();
     if result.is_err() { let _ = fs::remove_file(&temporary); }

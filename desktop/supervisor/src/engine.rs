@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -16,7 +16,7 @@ struct Ready {
     components: Value,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use crate::linux_process::OwnedProcess;
 #[cfg(windows)]
 use crate::windows::process::OwnedProcess;
@@ -34,6 +34,7 @@ pub(crate) struct Engine {
     active_version: String,
     active_unverified: bool,
     auto_rolled_back: bool,
+    change_listener: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
 }
 
 impl Engine {
@@ -51,6 +52,24 @@ impl Engine {
             active_version: updates::APP_VERSION.to_owned(),
             active_unverified: false,
             auto_rolled_back: false,
+            change_listener: None,
+        }
+    }
+
+    pub fn set_change_listener(&mut self, listener: Arc<dyn Fn(&'static str) + Send + Sync>) {
+        if let Some(ref rust_engine) = self.embedded {
+            rust_engine.set_change_listener(Some(Arc::clone(&listener)));
+        }
+        self.change_listener = Some(listener);
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        self.embedded.is_some()
+    }
+
+    fn emit_change(&self, topic: &'static str) {
+        if let Some(ref listener) = self.change_listener {
+            listener(topic);
         }
     }
 
@@ -101,12 +120,16 @@ impl Engine {
                 extra_tool_dirs,
             })
             .map_err(io::Error::other)?;
+            if let Some(ref listener) = self.change_listener {
+                engine.set_change_listener(Some(Arc::clone(listener)));
+            }
             self.components = engine.components_json();
             self.protocol_range = Some((1, 1));
             self.embedded = Some(engine);
             self.process = None;
             self.next_restart = None;
             self.state = "ready";
+            self.emit_change("status");
             return Ok(());
         }
 
@@ -165,6 +188,7 @@ impl Engine {
                 updates::mark_active_verified(&config.data_dir);
                 self.active_unverified = false;
             }
+            self.emit_change("status");
             Ok(())
         })();
 
@@ -204,6 +228,7 @@ impl Engine {
             self.state = "recovering";
             self.next_restart = Some(Instant::now() + Duration::from_millis(250 * (1 << self.generation.saturating_sub(1))));
         }
+        self.emit_change("status");
     }
 
     pub fn restart_now(&mut self, config: &Config) -> io::Result<()> {

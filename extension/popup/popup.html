@@ -11,16 +11,11 @@
     <!-- Header -->
     <header class="header">
       <div class="logo-area">
-        <svg class="logo-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M12 2L2 7L12 12L22 7L12 2Z" fill="url(#logo-grad)" />
-          <path d="M2 17L12 22L22 17" stroke="url(#logo-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-          <path d="M2 12L12 17L22 12" stroke="url(#logo-grad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-          <defs>
-            <linearGradient id="logo-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-              <stop stop-color="#a29bfe" />
-              <stop offset="1" stop-color="#6c5ce7" />
-            </linearGradient>
-          </defs>
+        <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+          <path d="M12 7v8"></path>
+          <path d="M8.5 11.5L12 15l3.5-3.5"></path>
+          <path d="M8 17h8"></path>
         </svg>
         <span class="logo-text">VidGrab</span>
       </div>
@@ -33,7 +28,7 @@
           Open in VidGrab
         </button>
         <button class="icon-button" id="settings-btn" type="button" title="Extension Settings" aria-label="Extension Settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
         </button>
       </div>
     </header>
@@ -44,13 +39,13 @@
       <button id="review-request-btn" class="text-button" type="button" hidden>Review request notices in Settings</button>
     </div>
 
-    <!-- Tab Bar (2 focused tabs: Queue & Detected) -->
+    <!-- Tab Bar (Queue & Detected) -->
     <nav class="tab-bar" aria-label="Extension views">
       <button class="tab-btn active" data-tab="queue" type="button">
-        Queue <span class="tab-badge" id="badge-queue">0</span>
+        Queue <span class="tab-badge tabular" id="badge-queue">0</span>
       </button>
       <button class="tab-btn" data-tab="detected" type="button">
-        Detected <span class="tab-badge" id="badge-detected">0</span>
+        Detected <span class="tab-badge tabular" id="badge-detected">0</span>
       </button>
     </nav>
 
@@ -61,7 +56,7 @@
         <!-- Non-blocking companion offline / incompatible notice inside Queue -->
         <div class="offline-card" id="backend-error-overlay" hidden>
           <div class="offline-card-header">
-            <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
+            <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
             <div>
               <h3>Companion Unavailable</h3>
               <p>Open VidGrab and review Browser connections, then retry. Page detection remains available in the Detected tab.</p>
@@ -74,15 +69,15 @@
         </div>
 
         <div class="queue-toolbar">
-          <p id="jobs-summary" class="jobs-summary" role="status"></p>
+          <p id="jobs-summary" class="jobs-summary tabular" role="status"></p>
           <button id="load-more-btn" class="text-button" type="button" hidden>Load more downloads</button>
         </div>
 
         <div class="download-list" id="queue-list"></div>
         <div class="empty-state" id="queue-empty">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="empty-icon"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="empty-icon" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
           <p>No active or queued downloads</p>
-          <span class="empty-hint">Paste a media URL below or pick one from Detected.</span>
+          <span class="empty-hint">Paste a media URL or cURL command below, or pick a stream from Detected.</span>
         </div>
 
         <div class="recent-section" id="recent-section" hidden>
@@ -100,25 +95,25 @@
           <p><strong>Restart Chrome to activate request observation:</strong> Page detection works now; close all Chrome windows and reopen Chrome once to capture request metadata.</p>
           <button class="text-button" id="detected-restart-settings-btn" type="button">Settings</button>
         </div>
-        <div class="panel-header-actions" id="detected-actions" style="display: none; justify-content: space-between; align-items: center; padding: 6px 8px; background: rgba(255,255,255,0.02); border-radius: 6px; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.04);">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <label class="checkbox-container" style="margin: 0; padding-left: 20px;">
+        <div class="panel-header-actions detected-selection-bar" id="detected-actions" style="display: none;">
+          <div class="detected-selection-left">
+            <label class="checkbox-container compact-checkbox">
               <input type="checkbox" id="detected-select-all" aria-label="Select all detected videos">
               <span class="checkbox-checkmark"></span>
               Select all
             </label>
-            <span id="detected-selected-count" style="font-size: 14px; font-weight: 600; color: var(--text-secondary);">0 selected</span>
+            <span id="detected-selected-count" class="selected-count-label tabular">0 selected</span>
           </div>
-          <div style="display: flex; gap: 8px;">
-            <button class="text-button" id="detected-download-btn" type="button" style="color: var(--accent-bright);" disabled>Download</button>
+          <div class="detected-selection-right">
+            <button class="text-button accent-text-btn" id="detected-download-btn" type="button" disabled>Download</button>
             <button class="text-button danger" id="detected-remove-btn" type="button" disabled>Remove</button>
           </div>
         </div>
         <div class="download-list" id="detected-list"></div>
         <div class="empty-state" id="detected-empty">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="empty-icon"><path d="M15 10l5 5-5 5M4 4v7a4 4 0 004 4h12"></path></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="empty-icon" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
           <p>No videos detected on this tab</p>
-          <span class="empty-hint">Play a video or navigate to a video page to detect.</span>
+          <span class="empty-hint">Play a video or navigate to a video page to detect streams and headers.</span>
         </div>
       </section>
     </main>
@@ -126,8 +121,8 @@
     <!-- Quick Download Bar -->
     <footer class="footer-bar">
       <div class="input-group">
-        <input type="text" id="video-url-input" aria-label="Media URL" placeholder="Paste video URL here..." autocomplete="off">
-        <button class="action-btn secondary" id="paste-btn" type="button" title="Paste from clipboard">
+        <input type="text" id="video-url-input" aria-label="Media URL" placeholder="Video URL or cURL…" autocomplete="off">
+        <button class="action-btn secondary" id="paste-btn" type="button" title="Paste URL or cURL from clipboard">
           Paste
         </button>
         <button class="action-btn primary" id="download-btn" type="button">
@@ -144,13 +139,57 @@
           <button class="close-btn" id="modal-close-btn" type="button" aria-label="Close download options">&times;</button>
         </div>
         <div class="modal-body">
-          <div class="ffmpeg-warning" id="modal-ffmpeg-warning" style="display: none; margin-bottom: 12px; padding: 8px 12px; background: rgba(255, 192, 72, 0.15); border: 1px solid var(--warning); border-radius: 6px; font-size: 14px; color: var(--warning); line-height: 1.4;">
-            <strong>Media tools unavailable:</strong> Audio extraction, conversion and subtitle embedding are disabled. Open VidGrab to review its media tools.
+          <div class="ffmpeg-warning" id="modal-ffmpeg-warning" style="display: none;">
+            <strong>Media tools unavailable:</strong> Audio extraction, conversion and subtitle embedding are disabled. Open VidGrab Diagnostics to install FFmpeg.
           </div>
           <div class="probe-recovery" id="probe-recovery" hidden>
             <button class="action-btn secondary" id="probe-action-btn" type="button" hidden></button>
             <button class="action-btn secondary" id="fresh-probe-btn" type="button" hidden>Probe with fresh cookies</button>
           </div>
+
+          <!-- Volatile Bearer / Custom CDN Headers Drawer -->
+          <details class="auth-drawer" id="modal-auth-drawer">
+            <summary class="auth-drawer-summary">
+              <span class="auth-drawer-label">
+                <svg class="inline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path></svg>
+                Auth &amp; Headers (Bearer / CDN)
+              </span>
+              <span class="auth-count-pill tabular" id="modal-auth-badge" hidden></span>
+            </summary>
+            <div class="auth-drawer-body">
+              <div class="form-group">
+                <label for="modal-bearer-input">Bearer token</label>
+                <div class="secret-field-row">
+                  <input type="password" id="modal-bearer-input" class="form-input mono-input" placeholder="eyJhbGci... (token or Bearer ...)" autocomplete="off" spellcheck="false">
+                  <button type="button" class="action-btn secondary compact-btn" id="modal-bearer-toggle">Show</button>
+                </div>
+              </div>
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="modal-origin-input">Origin</label>
+                  <input type="text" id="modal-origin-input" class="form-input mono-input" placeholder="https://player.example.com" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="form-group">
+                  <label for="modal-referer-input">Referer</label>
+                  <input type="text" id="modal-referer-input" class="form-input mono-input" placeholder="https://site.example.com/" autocomplete="off" spellcheck="false">
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="modal-custom-headers-input">Extra headers (Header-Name: value)</label>
+                <textarea id="modal-custom-headers-input" class="form-input mono-input auth-textarea" rows="2" placeholder="X-API-Key: your-key" spellcheck="false"></textarea>
+              </div>
+              <div class="form-group">
+                <label for="modal-allowed-hosts-input">Allowed CDN hosts (optional)</label>
+                <input type="text" id="modal-allowed-hosts-input" class="form-input mono-input" placeholder="*.cdn.example.com" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="auth-drawer-actions">
+                <button type="button" class="action-btn secondary compact-btn" id="modal-auth-reprobe-btn">Apply &amp; Re-probe</button>
+                <button type="button" class="text-button danger" id="modal-auth-clear-btn">Clear headers</button>
+              </div>
+              <p class="auth-volatile-note">Volatile memory only (5 min TTL) — never written to browser storage.</p>
+            </div>
+          </details>
+
           <!-- Single Video Content -->
           <div id="modal-single-video-content">
             <div class="video-preview-card">
@@ -158,47 +197,43 @@
               <div class="preview-info">
                 <h4 class="preview-title" id="modal-title">Loading video details...</h4>
                 <p class="preview-author" id="modal-author" role="status" aria-live="polite"></p>
-                <p class="preview-duration" id="modal-duration"></p>
+                <p class="preview-duration tabular" id="modal-duration"></p>
               </div>
             </div>
 
-            <div class="form-group" id="video-title-group" style="margin-top: 10px;">
+            <div class="form-group field-gap" id="video-title-group">
               <label for="custom-title-input">Title</label>
               <input type="text" id="custom-title-input" class="form-input" placeholder="Custom video title...">
             </div>
 
-            <div class="form-group" id="download-dir-group" style="margin-top: 10px;">
+            <div class="form-group field-gap" id="download-dir-group">
               <label for="modal-download-dir-input">Save location in app settings</label>
-              <input type="text" id="modal-download-dir-input" readonly class="form-input" placeholder="Managed by VidGrab app">
+              <input type="text" id="modal-download-dir-input" readonly class="form-input mono-input" placeholder="Managed by VidGrab app">
             </div>
 
-            <div class="form-group" id="output-template-group" style="margin-top: 10px;">
+            <div class="form-group field-gap" id="output-template-group">
               <label for="modal-output-template-input">Filename template in app settings</label>
-              <input type="text" id="modal-output-template-input" readonly class="form-input" placeholder="%(title)s.%(ext)s">
+              <input type="text" id="modal-output-template-input" readonly class="form-input mono-input" placeholder="%(title)s.%(ext)s">
             </div>
 
-            <div class="form-group" id="video-quality-group" style="margin-top: 10px;">
+            <div class="form-group field-gap" id="video-quality-group">
               <label for="format-select">Quality</label>
               <select id="format-select" class="form-select">
                 <option value="">App default</option>
               </select>
             </div>
 
-            <div class="form-group" id="audio-format-group" style="display: none; margin-top: 10px;">
-              <div style="display: flex; gap: 12px;">
-                <div style="flex: 1;">
-                  <label for="audio-format-select" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Audio Format</label>
-                  <select id="audio-format-select" class="form-select" style="width: 100%;">
-                    <option value="mp3">MP3 (320kbps)</option>
-                    <option value="m4a">M4A (AAC)</option>
-                    <option value="flac">FLAC (Lossless)</option>
-                    <option value="opus">Opus</option>
-                  </select>
-                </div>
-              </div>
+            <div class="form-group field-gap" id="audio-format-group" style="display: none;">
+              <label for="audio-format-select">Audio Format</label>
+              <select id="audio-format-select" class="form-select">
+                <option value="mp3">MP3 (320kbps)</option>
+                <option value="m4a">M4A (AAC)</option>
+                <option value="flac">FLAC (Lossless)</option>
+                <option value="opus">Opus</option>
+              </select>
             </div>
 
-            <div class="options-grid" style="margin-top: 12px;">
+            <div class="options-grid field-gap">
               <label class="checkbox-container">
                 <input type="checkbox" id="option-audio-only">
                 <span class="checkbox-checkmark"></span>
@@ -217,22 +252,22 @@
             </div>
 
             <!-- Subtitle options sub-group -->
-            <div id="subtitle-options-group" style="display: none; margin-top: 12px; padding: 12px; background: rgba(255,255,255,0.03); border-radius: 8px; border: 1px solid rgba(255,255,255,0.05);">
+            <div id="subtitle-options-group" class="sub-options-panel" style="display: none;">
               <div class="form-group">
                 <label for="subtitle-lang-select">Subtitle Languages</label>
-                <select id="subtitle-lang-select" class="form-select" multiple style="height: 60px; width: 100%;"></select>
-                <span style="font-size: 14px; color: var(--text-muted); margin-top: 4px; display: block;">Hold Ctrl/Cmd to select multiple</span>
+                <select id="subtitle-lang-select" class="form-select subtitle-multi" multiple></select>
+                <span class="field-hint">Hold Ctrl/Cmd to select multiple</span>
               </div>
-              <div style="display: flex; gap: 12px; margin-top: 8px; align-items: center;">
-                <div style="flex: 1;">
-                  <label for="subtitle-format-select" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Subtitle Format</label>
-                  <select id="subtitle-format-select" class="form-select" style="width: 100%;">
+              <div class="form-row-2 field-gap">
+                <div class="form-group">
+                  <label for="subtitle-format-select">Subtitle Format</label>
+                  <select id="subtitle-format-select" class="form-select">
                     <option value="srt">SRT</option>
                     <option value="vtt">VTT</option>
                     <option value="ass">ASS</option>
                   </select>
                 </div>
-                <div style="flex: 1; display: flex; align-items: flex-end; padding-top: 16px;">
+                <div class="embed-sub-col">
                   <label class="checkbox-container">
                     <input type="checkbox" id="option-embed-subtitles">
                     <span class="checkbox-checkmark"></span>
@@ -247,38 +282,36 @@
 
           <!-- Playlist Content -->
           <div id="modal-playlist-content" style="display: none;">
-            <div class="playlist-preview-card" style="display: flex; gap: 12px; margin-bottom: 12px; padding: 12px; background: rgba(255,255,255,0.03); border-radius: 8px; border: 1px solid rgba(255,255,255,0.05);">
+            <div class="playlist-preview-card">
               <div class="playlist-info">
-                <h4 class="playlist-title" id="playlist-title" style="margin: 0; font-size: 14px; font-weight: 600;">Playlist Title</h4>
-                <p class="playlist-meta" id="playlist-meta" style="margin: 4px 0 0 0; font-size: 14px; color: var(--text-secondary);"></p>
+                <h4 class="playlist-title" id="playlist-title">Playlist Title</h4>
+                <p class="playlist-meta tabular" id="playlist-meta"></p>
               </div>
             </div>
 
-            <div class="playlist-actions" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <span class="selected-count" id="playlist-selected-count" style="font-size: 14px; font-weight: 600; color: var(--text-secondary);">0 items selected</span>
-              <div class="action-buttons-row" style="display: flex; gap: 8px;">
-                <button class="text-button" id="playlist-select-all" type="button" style="font-size: 14px;">Select All</button>
-                <button class="text-button" id="playlist-deselect-all" type="button" style="font-size: 14px;">Deselect All</button>
+            <div class="playlist-actions">
+              <span class="selected-count tabular" id="playlist-selected-count">0 items selected</span>
+              <div class="action-buttons-row">
+                <button class="text-button" id="playlist-select-all" type="button">Select All</button>
+                <button class="text-button" id="playlist-deselect-all" type="button">Deselect All</button>
               </div>
             </div>
 
-            <div class="playlist-entries-list" id="playlist-entries-list" style="max-height: 180px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.05); border-radius: 6px; background: rgba(0,0,0,0.2); padding: 4px;"></div>
+            <div class="playlist-entries-list" id="playlist-entries-list"></div>
 
-            <div class="playlist-settings-group" style="margin-top: 12px; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 12px;">
-              <div style="display: flex; gap: 12px; flex-direction: column;">
-                <div style="flex: 1;" id="playlist-quality-col">
-                  <label for="playlist-format-select" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Shared Quality</label>
-                  <select id="playlist-format-select" class="form-select" style="width: 100%;">
-                    <option value="">App default</option>
-                    <option value="bestvideo[height<=?1080]+bestaudio/best">1080p</option>
-                    <option value="bestvideo[height<=?720]+bestaudio/best">720p</option>
-                    <option value="bestvideo[height<=?480]+bestaudio/best">480p</option>
-                  </select>
-                </div>
-                <div style="flex: 1; margin-top: 10px;">
-                  <label for="playlist-download-dir-input" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Save location in app settings</label>
-                  <input type="text" id="playlist-download-dir-input" readonly class="form-input" style="width: 100%;" placeholder="Managed by VidGrab app">
-                </div>
+            <div class="playlist-settings-group">
+              <div class="form-group" id="playlist-quality-col">
+                <label for="playlist-format-select">Shared Quality</label>
+                <select id="playlist-format-select" class="form-select">
+                  <option value="">App default</option>
+                  <option value="bestvideo[height<=?1080]+bestaudio/best">1080p</option>
+                  <option value="bestvideo[height<=?720]+bestaudio/best">720p</option>
+                  <option value="bestvideo[height<=?480]+bestaudio/best">480p</option>
+                </select>
+              </div>
+              <div class="form-group field-gap">
+                <label for="playlist-download-dir-input">Save location in app settings</label>
+                <input type="text" id="playlist-download-dir-input" readonly class="form-input mono-input" placeholder="Managed by VidGrab app">
               </div>
             </div>
           </div>
@@ -292,15 +325,15 @@
 
     <!-- Batch Download Modal -->
     <dialog class="modal-overlay" id="batch-modal" aria-labelledby="batch-modal-title">
-      <div class="modal-card" style="max-height: 320px;">
+      <div class="modal-card batch-modal-card">
         <div class="modal-header">
           <h3 class="modal-header-title" id="batch-modal-title">Batch Download Options</h3>
           <button class="close-btn" id="batch-modal-close-btn" type="button" aria-label="Close batch download options">&times;</button>
         </div>
-        <div class="modal-body" style="padding: 12px 16px;">
-          <div class="form-group" style="margin-top: 5px;">
-            <label for="batch-quality-select" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Shared Quality</label>
-            <select id="batch-quality-select" class="form-select" style="width: 100%;">
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="batch-quality-select">Shared Quality</label>
+            <select id="batch-quality-select" class="form-select">
               <option value="">App default</option>
               <option value="bestvideo[height<=?1080]+bestaudio/best">1080p</option>
               <option value="bestvideo[height<=?720]+bestaudio/best">720p</option>
@@ -308,11 +341,11 @@
               <option value="bestvideo[height<=?360]+bestaudio/best">360p</option>
             </select>
           </div>
-          <div class="form-group" style="margin-top: 10px;">
-            <label for="batch-download-dir-input" style="font-size: 14px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; display: block; margin-bottom: 5px;">Save location in app settings</label>
-            <input type="text" id="batch-download-dir-input" readonly class="form-input" style="width: 100%;" placeholder="Managed by VidGrab app">
+          <div class="form-group">
+            <label for="batch-download-dir-input">Save location in app settings</label>
+            <input type="text" id="batch-download-dir-input" readonly class="form-input mono-input" placeholder="Managed by VidGrab app">
           </div>
-          <div class="options-grid" style="margin-top: 15px;">
+          <div class="options-grid">
             <label class="checkbox-container">
               <input type="checkbox" id="batch-option-audio-only">
               <span class="checkbox-checkmark"></span>
@@ -320,7 +353,7 @@
             </label>
           </div>
         </div>
-        <div class="modal-footer" style="padding: 12px 16px;">
+        <div class="modal-footer">
           <button class="action-btn secondary" id="batch-modal-cancel-btn" type="button">Cancel</button>
           <button class="action-btn primary" id="batch-modal-start-btn" type="button">Start Downloads</button>
         </div>

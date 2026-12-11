@@ -3,6 +3,8 @@ use super::*;
 
 #[cfg(target_os = "linux")]
 const AUTOSTART_FILE: &str = "com.vidgrab.desktop.desktop";
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_FILE: &str = "com.vidgrab.desktop.plist";
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
@@ -137,6 +139,108 @@ pub fn remove_owned(dirs: &UserDirs, _app: Option<&Path>) -> io::Result<bool> {
         return Ok(false);
     }
     if !is_owned_desktop_entry(&fs::read(&path)?) {
+        return Ok(false);
+    }
+    fs::remove_file(&path)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+pub fn autostart_path(dirs: &UserDirs) -> PathBuf {
+    dirs.home.join("Library/LaunchAgents").join(LAUNCH_AGENT_FILE)
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_plist(app: &Path, start_minimized: bool) -> io::Result<Vec<u8>> {
+    let text = app
+        .to_str()
+        .ok_or_else(|| invalid_data("Application paths must be valid Unicode"))?;
+    if text.chars().any(char::is_control) {
+        return Err(invalid_data("Application paths cannot contain control characters"));
+    }
+    let escaped = xml_escape(text);
+    let minimized_arg = if start_minimized {
+        "\n    <string>--start-minimized</string>"
+    } else {
+        ""
+    };
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.vidgrab.desktop</string>
+  <key>X-VidGrab-Autostart</key>
+  <true/>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{escaped}</string>{minimized_arg}
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+    )
+    .into_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn is_owned_launch_agent(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.contains("<key>X-VidGrab-Autostart</key>"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn state(app: &Path, dirs: &UserDirs) -> io::Result<ManifestState> {
+    let _ = app;
+    validate_dirs(dirs)?;
+    let path = autostart_path(dirs);
+    check_destination(&path)?;
+    if !path.exists() {
+        return Ok(ManifestState::Missing);
+    }
+    Ok(if is_owned_launch_agent(&fs::read(&path)?) {
+        ManifestState::Registered
+    } else {
+        ManifestState::Conflict
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn enable(app: &Path, dirs: &UserDirs, start_minimized: bool) -> io::Result<()> {
+    validate_dirs(dirs)?;
+    absolute(app)?;
+    executable_file(app)?;
+    let path = autostart_path(dirs);
+    check_destination(&path)?;
+    if path.exists() && !is_owned_launch_agent(&fs::read(&path)?) {
+        return Err(permission_denied(
+            "An existing LaunchAgent entry belongs to another installation",
+        ));
+    }
+    private_directory(path.parent().unwrap())?;
+    atomic_write(&path, &launch_agent_plist(app, start_minimized)?, 0o600)
+}
+
+#[cfg(target_os = "macos")]
+pub fn remove_owned(dirs: &UserDirs, _app: Option<&Path>) -> io::Result<bool> {
+    validate_dirs(dirs)?;
+    let path = autostart_path(dirs);
+    check_destination(&path)?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    if !is_owned_launch_agent(&fs::read(&path)?) {
         return Ok(false);
     }
     fs::remove_file(&path)?;
@@ -320,7 +424,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            let base = std::env::temp_dir();
+            #[cfg(unix)]
+            let base = base.canonicalize().unwrap_or(base);
+            let root = base.join(format!(
                 "vidgrab-autostart-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -339,7 +446,7 @@ mod tests {
             let app = root.join("bin/vidgrab-desktop");
             fs::create_dir_all(app.parent().unwrap()).unwrap();
             fs::write(&app, b"owned desktop binary").unwrap();
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
             Self { root, dirs, app }
         }
@@ -409,6 +516,40 @@ mod tests {
         fs::remove_file(&entry).unwrap();
 
         fs::write(&entry, b"[Desktop Entry]\nName=Foreign\nExec=/usr/bin/other\n").unwrap();
+        assert_eq!(state(&fixture.app, &fixture.dirs).unwrap(), ManifestState::Conflict);
+        assert_eq!(enable(&fixture.app, &fixture.dirs, false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!remove_owned(&fixture.dirs, Some(&fixture.app)).unwrap());
+        assert!(entry.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_launch_agent_writes_plist_and_preserves_foreign_entries() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        assert_eq!(state(&fixture.app, &fixture.dirs).unwrap(), ManifestState::Missing);
+        enable(&fixture.app, &fixture.dirs, false).unwrap();
+        assert_eq!(state(&fixture.app, &fixture.dirs).unwrap(), ManifestState::Registered);
+        let content = fs::read_to_string(autostart_path(&fixture.dirs)).unwrap();
+        assert!(content.contains("<key>X-VidGrab-Autostart</key>"));
+        assert!(!content.contains("--start-minimized"));
+
+        enable(&fixture.app, &fixture.dirs, true).unwrap();
+        let minimized = fs::read_to_string(autostart_path(&fixture.dirs)).unwrap();
+        assert!(minimized.contains("--start-minimized"));
+
+        assert!(remove_owned(&fixture.dirs, Some(&fixture.app)).unwrap());
+        assert_eq!(state(&fixture.app, &fixture.dirs).unwrap(), ManifestState::Missing);
+
+        let entry = autostart_path(&fixture.dirs);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let target = fixture.root.join("foreign-target");
+        fs::write(&target, b"foreign").unwrap();
+        symlink(&target, &entry).unwrap();
+        assert_eq!(enable(&fixture.app, &fixture.dirs, false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_file(&entry).unwrap();
+
+        fs::write(&entry, b"<plist><dict><key>Label</key><string>other</string></dict></plist>").unwrap();
         assert_eq!(state(&fixture.app, &fixture.dirs).unwrap(), ManifestState::Conflict);
         assert_eq!(enable(&fixture.app, &fixture.dirs, false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(!remove_owned(&fixture.dirs, Some(&fixture.app)).unwrap());
