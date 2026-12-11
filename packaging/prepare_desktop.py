@@ -34,6 +34,7 @@ def prepare(bundle, tauri_dir, *, target=TARGET):
         "GPLv3.ffmpeg.txt": [
             engine / "_internal" / "notices" / "GPLv3.ffmpeg.txt",
             engine / "_internal" / "tools" / "GPLv3.ffmpeg.txt",
+            ROOT / "packaging" / "GPLv3.ffmpeg.txt",
         ],
     }
     resolved_notices = {}

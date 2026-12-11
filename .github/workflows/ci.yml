@@ -57,8 +57,8 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Run Rust supervisor & native-host tests
-        run: cargo test --locked -p vidgrab-supervisor -p vidgrab-native-host
+      - name: Run Rust engine, supervisor & native-host tests
+        run: cargo test --locked -p vidgrab-engine -p vidgrab-supervisor -p vidgrab-native-host
 
       - name: Run offline helper & signed-update E2E suites
         run: |
@@ -88,12 +88,10 @@ jobs:
             file squashfs-tools desktop-file-utils binutils dpkg-dev libfuse2t64 \
             rpm cpio
 
-      - name: Set up Python & uv
-        uses: astral-sh/setup-uv@v4
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --locked --group packaging
 
       - name: Set up Node.js & Rust
         uses: actions/setup-node@v4
@@ -108,20 +106,15 @@ jobs:
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage verified Linux components & frozen engine
+      - name: Stage Pure-Rust engine & native host
         run: |
           cargo fetch --locked
-          mkdir -p packaging/out/cache packaging/out/tools
-          .venv/bin/python packaging/fetch_components.py \
-            --lock packaging/components.lock.json \
-            --cache packaging/out/cache \
-            --output packaging/out/tools
-          .venv/bin/python packaging/stage_spike.py \
-            --components packaging/out/tools \
+          python3 packaging/stage_spike.py \
+            --engine rust \
             --output packaging/out/linux-stage \
             --data-dir /tmp/vidgrab-ci-data \
             --download-dir /tmp/vidgrab-ci-downloads
-          .venv/bin/python packaging/prepare_desktop.py \
+          python3 packaging/prepare_desktop.py \
             --bundle packaging/out/linux-stage \
             --target x86_64-unknown-linux-gnu
 
@@ -131,7 +124,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 npx --prefix desktop tauri build --no-sign --config "$PWD/packaging/ubuntu24.bundle.json" --bundles deb,rpm,appimage
           APPDIR=$(find target/release/bundle/appimage -maxdepth 1 -name "*.AppDir" | head -n 1)
           RAW_APPIMAGE=$(find target/release/bundle/appimage -maxdepth 1 -name "*.AppImage" | head -n 1)
-          .venv/bin/python packaging/prepare_appimage.py \
+          python3 packaging/prepare_appimage.py \
             --appdir "$APPDIR" \
             --bundle packaging/out/linux-stage \
             --output packaging/out/final.AppDir \
@@ -153,10 +146,10 @@ jobs:
         run: |
           DEB_PATH=$(find target/release/bundle/deb -name "*.deb" | head -n 1)
           RPM_PATH=$(find target/release/bundle/rpm -name "*.rpm" | head -n 1)
-          .venv/bin/python packaging/check_abi.py --tree packaging/out/linux-stage --max-glibc 2.39
-          .venv/bin/python tests/check_linux_package.py --deb "$DEB_PATH"
-          .venv/bin/python tests/check_rpm_package.py --rpm "$RPM_PATH" --max-glibc 2.39
-          .venv/bin/python tests/check_appimage_package.py --appimage packaging/out/VidGrab-final.AppImage --max-glibc 2.39
+          python3 packaging/check_abi.py --tree packaging/out/linux-stage --max-glibc 2.39
+          python3 tests/check_linux_package.py --deb "$DEB_PATH"
+          python3 tests/check_rpm_package.py --rpm "$RPM_PATH" --max-glibc 2.39
+          python3 tests/check_appimage_package.py --appimage packaging/out/VidGrab-final.AppImage --max-glibc 2.39
 
       - name: Upload verified .rpm package artifact
         uses: actions/upload-artifact@v4
@@ -173,12 +166,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python & uv
-        uses: astral-sh/setup-uv@v4
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --locked --group packaging
 
       - name: Set up Node.js & Rust
         uses: actions/setup-node@v4
@@ -188,30 +179,25 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Run Rust supervisor & native-host tests on Windows
-        run: cargo test --locked -p vidgrab-supervisor -p vidgrab-native-host
+      - name: Run Rust engine, supervisor & native-host tests on Windows
+        run: cargo test --locked -p vidgrab-engine -p vidgrab-supervisor -p vidgrab-native-host
 
       - name: Build desktop frontend
         run: |
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
 
-      - name: Stage verified Windows components, frozen engine & NSIS installer
+      - name: Stage Pure-Rust Windows engine & NSIS installer
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fetch --locked
-          New-Item -ItemType Directory -Force -Path packaging/out/cache, packaging/out/tools | Out-Null
-          .venv/Scripts/python.exe packaging/fetch_components.py `
-            --lock packaging/windows.components.lock.json `
-            --cache packaging/out/cache `
-            --output packaging/out/tools
-          .venv/Scripts/python.exe packaging/stage_spike.py `
-            --components packaging/out/tools `
+          python packaging/stage_spike.py `
+            --engine rust `
             --output packaging/out/win-stage `
             --data-dir C:\Temp\vidgrab-ci-data `
             --download-dir C:\Temp\vidgrab-ci-downloads
-          .venv/Scripts/python.exe packaging/prepare_desktop.py `
+          python packaging/prepare_desktop.py `
             --bundle packaging/out/win-stage `
             --target x86_64-pc-windows-msvc
           $winBundleConfig = (Resolve-Path "packaging/windows.bundle.json").Path

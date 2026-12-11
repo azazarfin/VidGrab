@@ -69,6 +69,31 @@ class AppImagePreparationTests(OfflineTestCase):
             preparer.prepare(appdir, bundle, output)
         self.assertFalse(output.exists())
 
+    def test_accepts_rust_on_demand_engine_bundle_without_prebundled_tools(self):
+        import json
+
+        preparer = self.preparer()
+        appdir = self.root / "rust-deployed.AppDir"
+        deployed = appdir / "usr/lib/VidGrab/engine"
+        staged = self.root / "rust-bundle/engine"
+        for engine in (deployed, staged):
+            (engine / "_internal/tools").mkdir(parents=True)
+            (engine / "_internal/notices").mkdir(parents=True)
+            (engine / "vidgrab-engine").write_bytes(b"pure-rust-engine")
+            (engine / "_internal/tools/manifest.json").write_text(
+                json.dumps({"schema": 1, "engine": "rust", "mode": "on-demand", "bundled_tools": []}),
+                encoding="utf-8",
+            )
+            for notice in ("LICENSE", "THIRD_PARTY.md", "GPLv3.ffmpeg.txt", "FONTS_LICENSE.txt"):
+                (engine / "_internal/notices" / notice).write_bytes(f"notice:{notice}".encode("utf-8"))
+        desktop = appdir / "usr/bin/vidgrab-desktop"
+        desktop.parent.mkdir(parents=True)
+        desktop.write_bytes(b"deployed desktop")
+        output = self.root / "rust-final.AppDir"
+        engine = preparer.prepare(appdir, staged.parent, output)
+        self.assertEqual(engine.read_bytes(), b"pure-rust-engine")
+        self.assertTrue((engine.parent / "_internal/notices/GPLv3.ffmpeg.txt").is_file())
+
     def test_refuses_a_dangling_output_symlink(self):
         preparer = self.preparer()
         appdir, bundle, _, _ = self.inputs()

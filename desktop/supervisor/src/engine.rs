@@ -23,6 +23,7 @@ use crate::windows::process::OwnedProcess;
 
 pub(crate) struct Engine {
     process: Option<OwnedProcess>,
+    embedded: Option<vidgrab_engine::RustEngine>,
     token: String,
     port: u16,
     pub generation: u8,
@@ -39,6 +40,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             process: None,
+            embedded: None,
             token: String::new(),
             port: 0,
             generation: 0,
@@ -53,6 +55,9 @@ impl Engine {
     }
 
     pub fn stop_cleanly(&mut self) {
+        if let Some(rust_engine) = self.embedded.take() {
+            rust_engine.shutdown();
+        }
         self.process.take();
         self.port = 0;
         self.next_restart = None;
@@ -61,7 +66,50 @@ impl Engine {
         self.state = "starting";
     }
 
+    fn wants_embedded_rust(config: &Config) -> bool {
+        if let Ok(mode) = std::env::var("VIDGRAB_ENGINE_MODE") {
+            if mode.eq_ignore_ascii_case("rust") || mode.eq_ignore_ascii_case("embedded") {
+                return true;
+            }
+            if mode.eq_ignore_ascii_case("external") {
+                return false;
+            }
+        }
+        config.engine.as_os_str() == "builtin"
+            || config.engine.file_name().and_then(|n| n.to_str()) == Some("vidgrab-rust-builtin")
+    }
+
     fn launch(&mut self, config: &Config) -> io::Result<()> {
+        if Self::wants_embedded_rust(config) {
+            self.active_version = env!("CARGO_PKG_VERSION").to_owned();
+            self.active_unverified = false;
+            self.auto_rolled_back = false;
+            self.generation += 1;
+            self.state = "starting";
+            let mut extra_tool_dirs = vec![config.data_dir.join("tools")];
+            if let Some(parent) = config.app.parent() {
+                extra_tool_dirs.push(parent.to_path_buf());
+                extra_tool_dirs.push(parent.join("tools"));
+            }
+            if let Some(parent) = config.engine.parent() {
+                extra_tool_dirs.push(parent.join("_internal/tools"));
+                extra_tool_dirs.push(parent.to_path_buf());
+            }
+            let engine = vidgrab_engine::RustEngine::start(vidgrab_engine::EngineConfig {
+                data_dir: config.data_dir.clone(),
+                download_dir: config.download_dir.clone(),
+                extra_tool_dirs,
+            })
+            .map_err(io::Error::other)?;
+            self.components = engine.components_json();
+            self.protocol_range = Some((1, 1));
+            self.embedded = Some(engine);
+            self.process = None;
+            self.next_restart = None;
+            self.state = "ready";
+            return Ok(());
+        }
+
         let target = updates::resolve_engine_target(&config.data_dir, &config.engine);
         self.active_version = target.version.clone();
         self.active_unverified = target.unverified;
@@ -190,8 +238,9 @@ impl Engine {
         let upd = updates::load_update_state(data_dir);
         json!({
             "state": self.state,
+            "engine_mode": if self.embedded.is_some() { "rust-embedded" } else { "external" },
             "supervisor_pid": std::process::id(),
-            "engine_pid": self.process.as_ref().map(|process| process.id()),
+            "engine_pid": if self.embedded.is_some() { Some(std::process::id()) } else { self.process.as_ref().map(|process| process.id()) },
             "engine_generation": self.generation,
             "components": self.components,
             "protocol_min": self.protocol_range.map(|range| range.0),
@@ -208,6 +257,19 @@ impl Engine {
 
     pub fn request(&self, operation: &str, params: &serde_json::Map<String, Value>, data_dir: &std::path::Path) -> io::Result<Value> {
         if self.state != "ready" { return Err(io::Error::other("Engine is not ready")); }
+        if let Some(ref rust_engine) = self.embedded {
+            return match operation {
+                "status" => {
+                    let mut snapshot = self.snapshot(data_dir);
+                    let response = rust_engine.spike_status();
+                    snapshot["jobs"] = response["jobs"].clone();
+                    snapshot["downloads_active"] = response["downloads_active"].clone();
+                    Ok(snapshot)
+                }
+                "v1.request" => Ok(rust_engine.dispatch_v1(&Value::Object(params.clone()))),
+                _ => Err(io::Error::other("Unsupported engine operation")),
+            };
+        }
         match operation {
             "status" => {
                 let mut snapshot = self.snapshot(data_dir);

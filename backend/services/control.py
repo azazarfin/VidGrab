@@ -137,7 +137,7 @@ class ControlService:
         if request.operation == "capabilities.get":
             result = Capabilities(fixture_only=self.fixture_validator is not None, instance_id=self.owner.id,
                                   features=["settings.revisions", "downloads.idempotency", "downloads.source", "events.snapshots", "events.replay",
-                                            "downloads.actions", "downloads.options", "auth.scoped", "auth.headers", "probes.http", "probes.fresh",
+                                            "downloads.actions", "downloads.options", "auth.scoped", "auth.headers", "auth.custom_headers", "probes.http", "probes.fresh",
                                             "downloads.priority", "downloads.schedule", "downloads.pause_resume", "downloads.history_delete",
                                             "diagnostics.summary", "settings.transliterate_bangla"],
                                   component_versions=self.component_versions)

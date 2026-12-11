@@ -73,7 +73,8 @@
       title: typeof input.title === 'string' ? input.title.slice(0, 512) : '',
       kind: browserLocal ? 'browser_stream' : kind(media, mime, input.kind === 'audio' ? 'audio' : source === 'page' ? 'page' : 'video'),
       source, confidence: source === 'page' || source === 'link' || browserLocal ? 'hint' : 'observed',
-      browser_local: browserLocal, browser_context: scope.browser_context || null };
+      browser_local: browserLocal, has_auth_headers: input.has_auth_headers === true,
+      browser_context: scope.browser_context || null };
   }
 
   function deduplicate(candidates) {

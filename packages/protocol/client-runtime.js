@@ -59,11 +59,35 @@ function matches(schema, value, root = schema, depth = 0) {
   return true;
 }
 
+const FORBIDDEN_AUTH_HEADERS = new Set([
+  'host', 'content-length', 'transfer-encoding', 'connection', 'keep-alive',
+  'upgrade', 'te', 'trailer', 'cookie', 'range', 'proxy-authorization', 'proxy-connection',
+]);
+
+function validCustomHeaders(headers) {
+  if (headers === undefined) return true;
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return false;
+  const entries = Object.entries(headers);
+  if (entries.length > 16) return false;
+  const seen = new Set();
+  for (const [name, val] of entries) {
+    if (typeof name !== 'string' || typeof val !== 'string') return false;
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/u.test(name)) return false;
+    const lower = name.toLowerCase();
+    if (FORBIDDEN_AUTH_HEADERS.has(lower) || lower.startsWith('sec-fetch-') || lower.startsWith('sec-ch-') || seen.has(lower)) return false;
+    seen.add(lower);
+    if (val.length > 8192 || /[\u0000-\u001f\u007f]/u.test(val)) return false;
+  }
+  return true;
+}
+
 export function validateRequest(request, contract) {
   const operation = Object.hasOwn(contract.operations, request?.operation || '') ? contract.operations[request.operation] : null;
-  return matches(contract.request, request) && !!operation && matches(operation.params, request.params)
+  if (!(matches(contract.request, request) && !!operation && matches(operation.params, request.params)
     && (!operation.mutation || typeof request.idempotency_key === 'string')
-    && new TextEncoder().encode(JSON.stringify(request)).length <= contract.max_payload_bytes;
+    && new TextEncoder().encode(JSON.stringify(request)).length <= contract.max_payload_bytes)) return false;
+  if (request.operation === 'auth.create' && !validCustomHeaders(request.params?.headers)) return false;
+  return true;
 }
 
 export function makeClient(transport, contract) {

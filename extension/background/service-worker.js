@@ -6,9 +6,15 @@ const api = self.vidGrabAPI;
 const DEFAULT_SETTINGS = { cookieForwardingEnabled: false, requestObservationEnabled: false, notificationPreference: 'both' };
 const read = keys => new Promise(resolve => chrome.storage.local.get(keys, resolve));
 
-chrome.tabs?.onRemoved?.addListener(tabId => self.vidGrabDiscovery.clear(tabId).catch(() => {}));
+chrome.tabs?.onRemoved?.addListener(tabId => {
+  self.vidGrabObservation?.clearTabHeaders?.(tabId);
+  return self.vidGrabDiscovery.clear(tabId).catch(() => {});
+});
 chrome.tabs?.onUpdated?.addListener((tabId, change) => {
-  if (change.url || change.status === 'loading') return self.vidGrabDiscovery.clear(tabId).catch(() => {});
+  if (change.url || change.status === 'loading') {
+    self.vidGrabObservation?.clearTabHeaders?.(tabId);
+    return self.vidGrabDiscovery.clear(tabId).catch(() => {});
+  }
 });
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await read(Object.keys(DEFAULT_SETTINGS));

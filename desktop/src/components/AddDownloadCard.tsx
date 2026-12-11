@@ -1,12 +1,27 @@
 import { useState } from 'react';
 import type { ClipboardEvent, FormEvent } from 'react';
 import type { DownloadOptions, DownloadParams, ProbeFormat, ProbeResult } from '../../../packages/protocol/generated/client';
-import { companionSession, pickUrlListFile } from '../protocol';
+import { companionControl, companionSession, pickUrlListFile } from '../protocol';
 import { formatBytes, localInputToUtcIso, validateHttpUrl } from './format';
+import { parseCurlOrFetch, suggestParentDomainPattern } from './curlParser';
+import {
+  IconDownload,
+  IconEye,
+  IconEyeOff,
+  IconFolder,
+  IconKey,
+  IconList,
+  IconPlus,
+  IconSearch,
+  IconSliders,
+  IconX,
+} from './Icons';
 
 interface Props {
   busy: boolean;
   connected: boolean;
+  instanceId?: string | null;
+  supportsCustomHeaders?: boolean;
   defaultFormat: string;
   downloadDir: string;
   hasPendingRequest: boolean;
@@ -14,6 +29,8 @@ interface Props {
   onBatchEnqueue: (items: DownloadParams[]) => Promise<{ submitted: number; total: number }>;
   onError: (message: string) => void;
 }
+
+type HostScopeMode = 'exact' | 'parent' | 'custom';
 
 function formatOptionLabel(fmt: ProbeFormat): string {
   const parts = [fmt.resolution || 'audio/other', fmt.ext];
@@ -26,6 +43,8 @@ function formatOptionLabel(fmt: ProbeFormat): string {
 export function AddDownloadCard({
   busy,
   connected,
+  instanceId,
+  supportsCustomHeaders = true,
   defaultFormat,
   downloadDir,
   hasPendingRequest,
@@ -35,8 +54,22 @@ export function AddDownloadCard({
 }: Props) {
   const [url, setUrl] = useState('');
   const [showOptions, setShowOptions] = useState(false);
+  const [showAuth, setShowAuth] = useState(false);
   const [showPaste, setShowPaste] = useState(false);
   const [pasteText, setPasteText] = useState('');
+  const [snippetBanner, setSnippetBanner] = useState('');
+
+  // Volatile Bearer / custom request headers state (never persisted to SQLite).
+  const [bearerToken, setBearerToken] = useState('');
+  const [showBearer, setShowBearer] = useState(false);
+  const [referer, setReferer] = useState('');
+  const [originHeader, setOriginHeader] = useState('');
+  const [userAgent, setUserAgent] = useState('');
+  const [customHeaders, setCustomHeaders] = useState<Array<{ name: string; value: string }>>([]);
+  const [hostScopeMode, setHostScopeMode] = useState<HostScopeMode>('parent');
+  const [customHostsText, setCustomHostsText] = useState('');
+
+  // Probe & options state.
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState('');
@@ -47,11 +80,130 @@ export function AddDownloadCard({
   const [scheduleLocal, setScheduleLocal] = useState('');
   const [downloadSubtitles, setDownloadSubtitles] = useState(false);
   const [embedThumbnail, setEmbedThumbnail] = useState(false);
+
+  // Batch URL list state.
   const [batchUrls, setBatchUrls] = useState<Array<{ url: string; selected: boolean; error?: string }>>([]);
   const [batchSource, setBatchSource] = useState('');
   const [batchTruncated, setBatchTruncated] = useState(false);
 
-  function buildParams(targetUrl: string, includeProbe = false): DownloadParams {
+  const activeHeaderCount =
+    (bearerToken.trim() ? 1 : 0)
+    + (referer.trim() ? 1 : 0)
+    + (originHeader.trim() ? 1 : 0)
+    + (userAgent.trim() ? 1 : 0)
+    + customHeaders.filter(h => h.name.trim() && h.value.trim()).length;
+
+  function buildAuthHeaders(): {
+    headers: Record<string, string>;
+    referer?: string;
+    user_agent?: string;
+    allowed_header_hosts: string[];
+  } | null {
+    const headers: Record<string, string> = {};
+    const cleanBearer = bearerToken.trim();
+    if (cleanBearer) {
+      headers.Authorization = /^bearer\s+/i.test(cleanBearer) ? cleanBearer : `Bearer ${cleanBearer}`;
+    }
+    if (originHeader.trim()) {
+      headers.Origin = originHeader.trim();
+    }
+    for (const row of customHeaders) {
+      const k = row.name.trim();
+      const v = row.value.trim();
+      if (k && v) headers[k] = v;
+    }
+    const cleanRef = referer.trim() || undefined;
+    const cleanUa = userAgent.trim() || undefined;
+    if (!Object.keys(headers).length && !cleanRef && !cleanUa) return null;
+
+    let allowedHosts: string[] = [];
+    if (hostScopeMode === 'parent') {
+      const suggested = suggestParentDomainPattern(url);
+      if (suggested) allowedHosts = [suggested];
+    } else if (hostScopeMode === 'custom') {
+      allowedHosts = customHostsText
+        .split(/[,\s]+/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean)
+        .slice(0, 16);
+    }
+
+    return {
+      headers,
+      referer: cleanRef,
+      user_agent: cleanUa,
+      allowed_header_hosts: allowedHosts,
+    };
+  }
+
+  async function mintVolatileAuthRef(targetUrl: string): Promise<string | undefined> {
+    const authPayload = buildAuthHeaders();
+    if (!authPayload) return undefined;
+    if (!instanceId) {
+      throw new Error('Wait for the engine to finish connecting before sending auth headers.');
+    }
+    if (Object.keys(authPayload.headers).length > 0 && !supportsCustomHeaders) {
+      throw new Error('The active engine does not support custom auth headers. Update or switch to the Rust engine.');
+    }
+    const params: {
+      instance_id: string;
+      url: string;
+      cookies: [];
+      ttl_seconds: number;
+      referer?: string;
+      user_agent?: string;
+      headers?: Record<string, string>;
+      allowed_header_hosts?: string[];
+    } = {
+      instance_id: instanceId,
+      url: targetUrl,
+      cookies: [],
+      ttl_seconds: 300,
+    };
+    if (authPayload.referer) params.referer = validateHttpUrl(authPayload.referer);
+    if (authPayload.user_agent) params.user_agent = authPayload.user_agent;
+    if (Object.keys(authPayload.headers).length > 0) params.headers = authPayload.headers;
+    if (authPayload.allowed_header_hosts.length > 0) {
+      params.allowed_header_hosts = authPayload.allowed_header_hosts;
+    }
+    const created = await companionControl.request('auth.create', params, {
+      request_id: crypto.randomUUID(),
+      idempotency_key: crypto.randomUUID(),
+    });
+    return created.reference;
+  }
+
+  function clearAuthHeaders() {
+    setBearerToken('');
+    setReferer('');
+    setOriginHeader('');
+    setUserAgent('');
+    setCustomHeaders([]);
+    setSnippetBanner('');
+  }
+
+  function applyParsedSnippet(raw: string): boolean {
+    const parsed = parseCurlOrFetch(raw);
+    if (!parsed) return false;
+    setUrl(parsed.url);
+    if (parsed.bearerToken) setBearerToken(parsed.bearerToken);
+    if (parsed.referer) setReferer(parsed.referer);
+    if (parsed.origin) setOriginHeader(parsed.origin);
+    if (parsed.userAgent) setUserAgent(parsed.userAgent);
+    if (parsed.customHeaders.length) setCustomHeaders(parsed.customHeaders);
+    const parts: string[] = [];
+    if (parsed.bearerToken) parts.push('Bearer token');
+    if (parsed.origin) parts.push('Origin');
+    if (parsed.referer) parts.push('Referer');
+    if (parsed.customHeaders.length) parts.push(`+${parsed.customHeaders.length} header${parsed.customHeaders.length === 1 ? '' : 's'}`);
+    setSnippetBanner(parts.length ? `Imported from cURL/fetch: ${parts.join(' · ')}` : 'Imported URL from cURL/fetch');
+    if (parts.length) setShowAuth(true);
+    setProbeResult(null);
+    setSelectedFormatId('');
+    return true;
+  }
+
+  function buildParams(targetUrl: string, includeProbe = false, authRef?: string): DownloadParams {
     const validUrl = validateHttpUrl(targetUrl);
     const params: DownloadParams = {
       url: validUrl,
@@ -59,6 +211,9 @@ export function AddDownloadCard({
       audio_format: audioFormat,
       priority,
     };
+    if (authRef) {
+      params.auth_ref = authRef;
+    }
     if (scheduleEnabled) {
       params.scheduled_at = localInputToUtcIso(scheduleLocal);
     }
@@ -117,7 +272,11 @@ export function AddDownloadCard({
     }
     setProbing(true);
     try {
-      const result = await companionSession.read('probes.create', { url: validUrl });
+      const authRef = await mintVolatileAuthRef(validUrl);
+      const result = await companionSession.read('probes.create', {
+        url: validUrl,
+        ...(authRef ? { auth_ref: authRef } : {}),
+      });
       setProbeResult(result);
       setSelectedFormatId('');
     } catch (reason) {
@@ -130,11 +289,14 @@ export function AddDownloadCard({
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     try {
-      const params = buildParams(url, true);
+      const validUrl = validateHttpUrl(url);
+      const authRef = await mintVolatileAuthRef(validUrl);
+      const params = buildParams(validUrl, true, authRef);
       await onEnqueue(params);
       setUrl('');
       setProbeResult(null);
       setSelectedFormatId('');
+      setSnippetBanner('');
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -154,6 +316,11 @@ export function AddDownloadCard({
   function handleReviewPasted() {
     onError('');
     if (!pasteText.trim()) return;
+    if (applyParsedSnippet(pasteText)) {
+      setPasteText('');
+      setShowPaste(false);
+      return;
+    }
     applyUrlLines(pasteText.split(/\r?\n/), 'pasted URL list');
     setPasteText('');
     setShowPaste(false);
@@ -161,6 +328,13 @@ export function AddDownloadCard({
 
   function handleUrlPaste(event: ClipboardEvent<HTMLInputElement>) {
     const pasted = event.clipboardData?.getData('text') || '';
+    if (!pasted) return;
+    if (parseCurlOrFetch(pasted)) {
+      event.preventDefault();
+      onError('');
+      applyParsedSnippet(pasted);
+      return;
+    }
     if (!/[\r\n]/.test(pasted)) return;
     event.preventDefault();
     onError('');
@@ -171,12 +345,14 @@ export function AddDownloadCard({
     const chosenIndices: number[] = [];
     const items: DownloadParams[] = [];
     try {
-      batchUrls.forEach((entry, index) => {
+      for (let index = 0; index < batchUrls.length; index++) {
+        const entry = batchUrls[index];
         if (entry.selected && !entry.error) {
           chosenIndices.push(index);
-          items.push(buildParams(entry.url, false));
+          const authRef = activeHeaderCount > 0 ? await mintVolatileAuthRef(entry.url) : undefined;
+          items.push(buildParams(entry.url, false, authRef));
         }
-      });
+      }
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : String(reason));
       return;
@@ -193,87 +369,269 @@ export function AddDownloadCard({
     }
   }
 
+  const parentSuggestion = suggestParentDomainPattern(url);
+
   return (
-    <section className="card add-download-card" aria-labelledby="add-download-heading">
-      <div className="card-header">
-        <h2 id="add-download-heading">Add URL or batch</h2>
+    <section className="panel add-download-card" aria-labelledby="add-download-heading">
+      <div className="panel-header">
+        <div className="panel-title-group">
+          <h2 id="add-download-heading">New download</h2>
+          <span className="subtle-caption">Paste a video URL, HLS stream, or DevTools cURL command</span>
+        </div>
         <div className="inline-actions">
           <button
+            id="toggle-auth-headers"
+            className={`ghost compact ${showAuth || activeHeaderCount > 0 ? 'is-active' : ''}`}
+            type="button"
+            onClick={() => setShowAuth(open => !open)}
+            aria-expanded={showAuth}
+          >
+            <IconKey size={15} />
+            <span>Headers &amp; Bearer</span>
+            {activeHeaderCount > 0 && <span className="pill-count">{activeHeaderCount}</span>}
+          </button>
+          <button
             id="toggle-media-options"
-            className="secondary compact"
+            className={`ghost compact ${showOptions ? 'is-active' : ''}`}
             type="button"
             onClick={() => setShowOptions(open => !open)}
             aria-expanded={showOptions}
           >
-            {showOptions ? 'Hide options' : 'Options'}
+            <IconSliders size={15} />
+            <span>{showOptions ? 'Hide options' : 'Options'}</span>
           </button>
           <button
-            className="secondary compact"
+            className={`ghost compact ${showPaste ? 'is-active' : ''}`}
             type="button"
             onClick={() => setShowPaste(open => !open)}
             aria-expanded={showPaste}
             disabled={busy || !connected || hasPendingRequest}
           >
-            Paste URL list
+            <IconList size={15} />
+            <span>Paste URL list</span>
           </button>
           <button
-            className="secondary compact"
+            className="ghost compact"
             type="button"
             onClick={handleImportList}
             disabled={busy || !connected || hasPendingRequest}
           >
-            Import URL list…
+            <IconFolder size={15} />
+            <span>Import URL list…</span>
           </button>
         </div>
       </div>
 
       <form className="download-form" onSubmit={handleSubmit}>
-        <label htmlFor="media-url">Media URL</label>
-        <input
-          id="media-url"
-          type="url"
-          value={url}
-          required
-          maxLength={16384}
-          placeholder="https://example.com/video"
-          aria-describedby="download-help"
-          onPaste={handleUrlPaste}
-          onChange={event => {
-            const next = event.target.value;
-            setUrl(next);
-            if (probeResult && next.trim() !== probeResult.url) {
-              setProbeResult(null);
-              setSelectedFormatId('');
-            }
-          }}
-        />
-        <div className="download-submit-actions">
-          <button
-            className="secondary"
-            type="button"
-            onClick={() => void handleInspectFormats()}
-            disabled={busy || probing || !connected || hasPendingRequest || !url.trim()}
-          >
-            {probing ? 'Inspecting…' : 'Inspect formats'}
-          </button>
-          <button className="primary" type="submit" disabled={busy || probing || !connected || hasPendingRequest}>
-            {busy ? 'Working…' : 'Download'}
-          </button>
+        <label htmlFor="media-url" className="sr-only">Media URL</label>
+        <div className="url-input-row">
+          <input
+            id="media-url"
+            type="url"
+            value={url}
+            required
+            maxLength={16384}
+            placeholder="https://cdn.example.com/stream.m3u8 or paste Copy as cURL…"
+            aria-describedby="download-help"
+            onPaste={handleUrlPaste}
+            onChange={event => {
+              const next = event.target.value;
+              setUrl(next);
+              if (probeResult && next.trim() !== probeResult.url) {
+                setProbeResult(null);
+                setSelectedFormatId('');
+              }
+            }}
+          />
+          <div className="download-submit-actions">
+            <button
+              className="secondary"
+              type="button"
+              onClick={() => void handleInspectFormats()}
+              disabled={busy || probing || !connected || hasPendingRequest || !url.trim()}
+            >
+              <IconSearch size={15} />
+              <span>{probing ? 'Inspecting…' : 'Inspect formats'}</span>
+            </button>
+            <button className="primary" type="submit" disabled={busy || probing || !connected || hasPendingRequest}>
+              <IconDownload size={15} />
+              <span>{busy ? 'Working…' : 'Download'}</span>
+            </button>
+          </div>
         </div>
 
+        {snippetBanner && (
+          <div className="inline-notice success-tint" role="status">
+            <IconKey size={15} />
+            <span>{snippetBanner}</span>
+            <button className="icon-clear" type="button" onClick={clearAuthHeaders} aria-label="Clear imported auth headers">
+              <IconX size={14} />
+            </button>
+          </div>
+        )}
+
+        {showAuth && (
+          <div className="drawer-section auth-drawer" aria-label="Bearer token and custom request headers">
+            <div className="drawer-head">
+              <div>
+                <strong>Protected CDN authentication</strong>
+                <p className="helper">
+                  Tokens stay strictly in volatile memory and are never written to disk or history.
+                </p>
+              </div>
+              {activeHeaderCount > 0 && (
+                <button className="ghost compact" type="button" onClick={clearAuthHeaders}>
+                  Clear headers
+                </button>
+              )}
+            </div>
+
+            <div className="auth-grid">
+              <div className="field-inline full-span">
+                <label htmlFor="auth-bearer-token">Bearer token (Authorization header)</label>
+                <div className="secret-input-wrap">
+                  <input
+                    id="auth-bearer-token"
+                    type={showBearer ? 'text' : 'password'}
+                    value={bearerToken}
+                    placeholder="eyJhbGciOiJIUzI1NiIs… (Bearer prefix optional)"
+                    autoComplete="off"
+                    spellCheck={false}
+                    onChange={event => setBearerToken(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="ghost compact"
+                    onClick={() => setShowBearer(v => !v)}
+                    aria-label={showBearer ? 'Hide Bearer token' : 'Show Bearer token'}
+                  >
+                    {showBearer ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                  </button>
+                </div>
+              </div>
+
+              <label className="field-inline">
+                Referer URL
+                <input
+                  id="auth-referer"
+                  type="url"
+                  value={referer}
+                  placeholder="https://player.example.com/"
+                  onChange={event => setReferer(event.target.value)}
+                />
+              </label>
+
+              <label className="field-inline">
+                Origin header
+                <input
+                  id="auth-origin"
+                  type="text"
+                  value={originHeader}
+                  placeholder="https://player.example.com"
+                  onChange={event => setOriginHeader(event.target.value)}
+                />
+              </label>
+
+              <label className="field-inline">
+                Custom User-Agent (optional)
+                <input
+                  id="auth-user-agent"
+                  type="text"
+                  value={userAgent}
+                  placeholder="Leave blank for default"
+                  onChange={event => setUserAgent(event.target.value)}
+                />
+              </label>
+
+              <div className="field-inline">
+                <label htmlFor="auth-host-scope">Send headers across CDN redirects</label>
+                <select
+                  id="auth-host-scope"
+                  value={hostScopeMode}
+                  onChange={event => setHostScopeMode(event.target.value as HostScopeMode)}
+                >
+                  <option value="exact">Exact origin only (strictest)</option>
+                  <option value="parent">
+                    {parentSuggestion ? `Same site (${parentSuggestion})` : 'Same parent domain (*.domain)'}
+                  </option>
+                  <option value="custom">Custom CDN host patterns…</option>
+                </select>
+              </div>
+
+              {hostScopeMode === 'custom' && (
+                <label className="field-inline full-span">
+                  Allowed CDN hosts (comma-separated, e.g. *.cloudfront.net, edge.provider.com)
+                  <input
+                    id="auth-custom-hosts"
+                    type="text"
+                    value={customHostsText}
+                    placeholder="*.cdn.example.com, media-edge.example.net"
+                    onChange={event => setCustomHostsText(event.target.value)}
+                  />
+                </label>
+              )}
+            </div>
+
+            <div className="custom-headers-block">
+              <div className="custom-headers-head">
+                <span className="field-label">Additional custom headers</span>
+                <button
+                  type="button"
+                  className="ghost compact"
+                  disabled={customHeaders.length >= 12}
+                  onClick={() => setCustomHeaders(prev => [...prev, { name: '', value: '' }])}
+                >
+                  <IconPlus size={14} />
+                  <span>Add header</span>
+                </button>
+              </div>
+              {customHeaders.map((row, idx) => (
+                <div className="custom-header-row" key={idx}>
+                  <input
+                    type="text"
+                    aria-label={`Header name ${idx + 1}`}
+                    placeholder="X-Playback-Session-Id"
+                    value={row.name}
+                    onChange={event =>
+                      setCustomHeaders(prev => prev.map((item, i) => (i === idx ? { ...item, name: event.target.value } : item)))
+                    }
+                  />
+                  <input
+                    type="text"
+                    aria-label={`Header value ${idx + 1}`}
+                    placeholder="Value"
+                    value={row.value}
+                    onChange={event =>
+                      setCustomHeaders(prev => prev.map((item, i) => (i === idx ? { ...item, value: event.target.value } : item)))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="ghost compact"
+                    aria-label={`Remove header ${idx + 1}`}
+                    onClick={() => setCustomHeaders(prev => prev.filter((_, i) => i !== idx))}
+                  >
+                    <IconX size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {probeResult && (
-          <div className="probe-preview" aria-label="Inspected media formats">
+          <div className="drawer-section probe-preview" aria-label="Inspected media formats">
             <div className="batch-header">
               <div>
                 <strong>{probeResult.title || 'Inspected media'}</strong>
                 <p className="helper">
                   {probeResult.is_playlist
                     ? `Playlist (${probeResult.entry_count} entr${probeResult.entry_count === 1 ? 'y' : 'ies'})`
-                    : `${probeResult.format_count} format${probeResult.format_count === 1 ? '' : 's'} inspected`}
+                    : `${probeResult.format_count} format${probeResult.format_count === 1 ? '' : 's'} available`}
                 </p>
               </div>
               <button
-                className="secondary compact"
+                className="ghost compact"
                 type="button"
                 onClick={() => {
                   setProbeResult(null);
@@ -306,7 +664,7 @@ export function AddDownloadCard({
         )}
 
         {showOptions && (
-          <div className="media-options-grid">
+          <div className="drawer-section media-options-grid">
             <label className="checkbox-label">
               <input
                 id="option-audio-only"
@@ -381,14 +739,17 @@ export function AddDownloadCard({
           </div>
         )}
 
-        <p className="helper" id="download-help">
-          App format: {defaultFormat || 'Loading defaults…'}. Save location: {downloadDir || 'Loading…'}.
+        <p className="helper meta-footer" id="download-help">
+          <span>Format: <code>{defaultFormat || 'Loading…'}</code></span>
+          <span className="dot-sep" aria-hidden="true">·</span>
+          <span className="path-text">Save to: <code>{downloadDir || 'Loading…'}</code></span>
         </p>
       </form>
 
       {showPaste && (
-        <div className="paste-preview">
+        <div className="drawer-section paste-preview">
           <label htmlFor="batch-paste-input">Paste URLs (one per line)</label>
+          <p className="helper">You can also paste a DevTools cURL or fetch command to auto-fill URL and Bearer headers.</p>
           <textarea
             id="batch-paste-input"
             rows={4}
@@ -399,7 +760,7 @@ export function AddDownloadCard({
           />
           <div className="inline-actions">
             <button
-              className="secondary compact"
+              className="primary compact"
               type="button"
               onClick={handleReviewPasted}
               disabled={busy || !pasteText.trim()}
@@ -407,7 +768,7 @@ export function AddDownloadCard({
               Review pasted URLs
             </button>
             <button
-              className="secondary compact"
+              className="ghost compact"
               type="button"
               onClick={() => {
                 setPasteText('');
@@ -422,7 +783,7 @@ export function AddDownloadCard({
       )}
 
       {batchUrls.length > 0 && (
-        <div className="batch-preview" aria-label="Imported URL list">
+        <div className="drawer-section batch-preview" aria-label="Imported URL list">
           <div className="batch-header">
             <span className="helper">
               {batchUrls.filter(item => item.selected && !item.error).length} of {batchUrls.length} URLs ready from <span className="path-text">{batchSource}</span>
@@ -430,7 +791,7 @@ export function AddDownloadCard({
             </span>
             <div className="inline-actions">
               <button
-                className="secondary compact"
+                className="ghost compact"
                 type="button"
                 onClick={() => { setBatchUrls([]); setBatchSource(''); }}
                 disabled={busy}

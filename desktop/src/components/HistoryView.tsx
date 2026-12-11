@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ActionParams, Counts, Job } from '../../../packages/protocol/generated/client';
 import { companionSession } from '../protocol';
 import { JOB_STATUS_LABELS, formatBytes, formatTimestamp } from './format';
+import { IconExternalLink, IconFilm, IconFolder, IconRotateCw, IconTrash } from './Icons';
 
 interface Props {
   connected: boolean;
@@ -72,30 +73,32 @@ export function HistoryView({
   });
 
   return (
-    <section className="card history-view" aria-labelledby="history-title">
-      <div className="card-header">
-        <div>
+    <section className="panel history-view" aria-labelledby="history-title">
+      <div className="panel-header">
+        <div className="panel-title-group">
           <h2 id="history-title">History</h2>
-          <p className="helper">
-            {counts ? `${counts.history} finished, failed, or cancelled` : `${jobs.length} shown`} · Deleting history keeps files saved on disk.
+          <p className="helper tabular">
+            {counts ? `${counts.history} finished, failed, or cancelled` : `${jobs.length} shown`} · Clearing history keeps files saved on disk.
           </p>
         </div>
         <div className="inline-actions">
           <button
-            className="secondary compact"
+            className="ghost compact"
             type="button"
             disabled={busy || loading || !connected}
             onClick={() => void load(null, false)}
           >
-            Refresh
+            <IconRotateCw size={14} />
+            <span>Refresh</span>
           </button>
           <button
-            className="secondary compact critical"
+            className="ghost compact critical"
             type="button"
             disabled={busy || !connected || hasPendingRequest || (counts ? counts.history === 0 : jobs.length === 0)}
             onClick={() => clearDialogRef.current?.showModal()}
           >
-            Clear history
+            <IconTrash size={14} />
+            <span>Clear history</span>
           </button>
         </div>
       </div>
@@ -126,76 +129,99 @@ export function HistoryView({
         <p className="helper">Loading history…</p>
       ) : filteredJobs.length ? (
         <ul className="jobs">
-          {filteredJobs.map(job => (
-            <li className="job" key={job.id} data-status={job.status}>
-              <div className="job-main">
-                <span className="job-title">{job.title || 'Download'}</span>
-                <div className="job-meta">
-                  <span className="job-status">{JOB_STATUS_LABELS[job.status] || job.status}</span>
-                  {job.file_size !== null && <span className="meta-chip">{formatBytes(job.file_size)}</span>}
-                  {job.completed_at && <span className="meta-chip">{formatTimestamp(job.completed_at)}</span>}
+          {filteredJobs.map(job => {
+            const tone = job.status === 'complete' ? 'tone-success' : 'tone-error';
+            return (
+              <li className="job" key={job.id} data-status={job.status}>
+                <div className="job-row-top">
+                  <div className={`job-icon ${tone}`} aria-hidden="true">
+                    <IconFilm size={16} />
+                  </div>
+                  <div className="job-heading">
+                    <div className="job-title-line">
+                      <span className="job-title">{job.title || 'Download'}</span>
+                      <span className={`job-status ${tone}`}>
+                        {JOB_STATUS_LABELS[job.status] || job.status}
+                      </span>
+                    </div>
+                    <div className="job-meta tabular">
+                      {job.file_size !== null && <span className="meta-chip">{formatBytes(job.file_size)}</span>}
+                      {job.completed_at && <span className="meta-chip">{formatTimestamp(job.completed_at)}</span>}
+                    </div>
+                  </div>
                 </div>
-              </div>
-              {job.file_path && <span className="file-name">{job.file_path}</span>}
-              {job.error_code && (
-                <span className="error">
-                  {job.error_code}{job.error_message ? `: ${job.error_message}` : ''}
-                </span>
-              )}
-              {job.error_code === 'FORMAT_UNAVAILABLE' && (
-                <>
-                  <p className="helper">Review this media's current formats in the VidGrab browser popup before starting it again.</p>
-                  <span className="file-name">{job.url}</span>
-                </>
-              )}
-              <div className="job-actions">
-                {job.status === 'complete' && job.file_path && (
+                {job.file_path && <span className="file-name">{job.file_path}</span>}
+                {job.error_code && (
+                  <span className="error">
+                    {job.error_code}{job.error_message ? `: ${job.error_message}` : ''}
+                  </span>
+                )}
+                {job.error_code === 'FORMAT_UNAVAILABLE' && (
                   <>
-                    <button className="secondary compact" type="button" onClick={() => onOpen(job.id)} disabled={busy}>
-                      Open
-                    </button>
-                    <button className="secondary compact" type="button" onClick={() => onReveal(job.id)} disabled={busy}>
-                      Show in folder
-                    </button>
+                    <p className="helper">Review this media's current formats before starting it again.</p>
+                    <span className="file-name">{job.url}</span>
                   </>
                 )}
-                {['failed', 'cancelled'].includes(job.status) && (
+                <div className="job-actions">
+                  {job.status === 'complete' && job.file_path && (
+                    <>
+                      <button className="secondary compact" type="button" onClick={() => onOpen(job.id)} disabled={busy}>
+                        <IconExternalLink size={14} />
+                        <span>Open</span>
+                      </button>
+                      <button className="ghost compact" type="button" onClick={() => onReveal(job.id)} disabled={busy}>
+                        <IconFolder size={14} />
+                        <span>Show in folder</span>
+                      </button>
+                    </>
+                  )}
+                  {['failed', 'cancelled'].includes(job.status) && (
+                    <button
+                      className="secondary compact"
+                      type="button"
+                      disabled={busy || !connected || hasPendingRequest}
+                      onClick={() => onAction(job, 'retry')}
+                    >
+                      <IconRotateCw size={14} />
+                      <span>Retry</span>
+                    </button>
+                  )}
                   <button
-                    className="secondary compact"
+                    className="ghost compact"
                     type="button"
                     disabled={busy || !connected || hasPendingRequest}
-                    onClick={() => onAction(job, 'retry')}
+                    onClick={() => onAction(job, 'delete_history')}
                   >
-                    Retry
+                    <IconTrash size={14} />
+                    <span>Remove entry</span>
                   </button>
-                )}
-                <button
-                  className="secondary compact"
-                  type="button"
-                  disabled={busy || !connected || hasPendingRequest}
-                  onClick={() => onAction(job, 'delete_history')}
-                >
-                  Remove entry
-                </button>
-              </div>
-            </li>
-          ))}
+                </div>
+              </li>
+            );
+          })}
         </ul>
       ) : jobs.length > 0 ? (
-        <p className="empty">No matching history entries</p>
+        <div className="empty-state">
+          <p className="empty">No matching history entries</p>
+        </div>
       ) : (
-        <p className="empty">No completed or past downloads yet</p>
+        <div className="empty-state">
+          <p className="empty">No completed or past downloads yet</p>
+          <p className="helper">Finished downloads appear here with 1-click Open and Show in folder actions.</p>
+        </div>
       )}
 
       {nextAfter && (
-        <button
-          className="secondary"
-          type="button"
-          disabled={busy || loading || !connected}
-          onClick={() => void load(nextAfter, true)}
-        >
-          Load more history
-        </button>
+        <div className="load-more-row">
+          <button
+            className="secondary compact"
+            type="button"
+            disabled={busy || loading || !connected}
+            onClick={() => void load(nextAfter, true)}
+          >
+            Load more history
+          </button>
+        </div>
       )}
 
       <dialog

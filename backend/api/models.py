@@ -126,6 +126,13 @@ class BrowserCookie(Model):
         return value
 
 
+FORBIDDEN_CUSTOM_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+    "upgrade", "te", "trailer", "cookie", "range", "proxy-authorization", "proxy-connection",
+})
+HEADER_NAME_CHARS = frozenset("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+
 class AuthParams(Model):
     instance_id: Identifier
     url: MediaUrl
@@ -133,6 +140,8 @@ class AuthParams(Model):
     cookies: list[BrowserCookie] = Field(default_factory=list, max_length=128)
     user_agent: str | None = Field(default=None, min_length=1, max_length=1024)
     referer: MediaUrl | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    allowed_header_hosts: list[str] = Field(default_factory=list, max_length=16)
     ttl_seconds: int = Field(default=300, ge=30, le=900)
 
     @field_validator("user_agent")
@@ -141,6 +150,43 @@ class AuthParams(Model):
         if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError("User agents cannot contain control characters")
         return value
+
+    @field_validator("headers")
+    @classmethod
+    def custom_headers(cls, value):
+        if len(value) > 16:
+            raise ValueError("At most 16 custom request headers are allowed")
+        seen = set()
+        for raw_name, raw_val in value.items():
+            if not isinstance(raw_name, str) or not isinstance(raw_val, str):
+                raise ValueError("Header names and values must be strings")
+            if not 1 <= len(raw_name) <= 64 or any(char not in HEADER_NAME_CHARS for char in raw_name):
+                raise ValueError("Invalid HTTP header name")
+            lower = raw_name.lower()
+            if lower in FORBIDDEN_CUSTOM_HEADERS or lower.startswith("sec-fetch-") or lower.startswith("sec-ch-"):
+                raise ValueError(f"Header '{raw_name}' is not permitted in custom auth headers")
+            if lower in seen:
+                raise ValueError("Duplicate header names differing only by case are not allowed")
+            seen.add(lower)
+            if len(raw_val) > 8192 or any(ord(char) < 32 or ord(char) == 127 for char in raw_val):
+                raise ValueError("Header values cannot exceed 8192 bytes or contain control characters")
+        return value
+
+    @field_validator("allowed_header_hosts")
+    @classmethod
+    def header_host_patterns(cls, values):
+        cleaned = []
+        for raw in values:
+            if not isinstance(raw, str):
+                raise ValueError("Allowed header hosts must be strings")
+            host = raw.strip().lower()
+            if not 1 <= len(host) <= 253 or any(ord(c) <= 32 or ord(c) == 127 for c in host):
+                raise ValueError("Invalid allowed header host pattern")
+            candidate = host[2:] if host.startswith("*.") else host
+            if not candidate or "/" in candidate or ":" in candidate or "*" in candidate:
+                raise ValueError("Allowed header hosts must be hostnames or '*.domain' patterns")
+            cleaned.append(host)
+        return cleaned
 
 
 class AuthReference(Model):

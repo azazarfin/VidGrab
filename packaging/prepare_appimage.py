@@ -34,8 +34,19 @@ def prepare(appdir, bundle, output):
     if relative == Path(".") or deployed.parent.is_symlink():
         raise ValueError("Select a complete AppDir with an engine resource directory")
     staged = bundle / "engine"
-    required = [staged / "vidgrab-engine", staged / "_internal/tools/manifest.json"]
-    required.extend(staged / "_internal/tools" / name for name in ("deno", "ffmpeg", "ffprobe"))
+    manifest_path = staged / "_internal/tools/manifest.json"
+    required = [staged / "vidgrab-engine", manifest_path]
+    manifest_data = {}
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest_data = {}
+    if isinstance(manifest_data, dict) and manifest_data.get("mode") == "on-demand":
+        bundled_tools = manifest_data.get("bundled_tools") or []
+        required.extend(staged / "_internal/tools" / name for name in bundled_tools if isinstance(name, str))
+    else:
+        required.extend(staged / "_internal/tools" / name for name in ("deno", "ffmpeg", "ffprobe"))
     required.extend(
         staged / "_internal/notices" / name
         for name in ("LICENSE", "THIRD_PARTY.md", "GPLv3.ffmpeg.txt", "FONTS_LICENSE.txt")

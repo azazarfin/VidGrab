@@ -80,11 +80,9 @@ jobs:
             file squashfs-tools desktop-file-utils binutils dpkg-dev libfuse2t64 \
             rpm cpio
 
-      - uses: astral-sh/setup-uv@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --locked --group packaging
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -92,7 +90,7 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build desktop frontend & frozen engine
+      - name: Build desktop frontend & Pure-Rust engine
         env:
           VIDGRAB_UPDATE_PUBLIC_KEY: ${{ vars.VIDGRAB_UPDATE_PUBLIC_KEY }}
           VIDGRAB_UPDATE_MANIFEST_URL_LINUX: ${{ vars.VIDGRAB_UPDATE_MANIFEST_URL_LINUX }}
@@ -108,24 +106,20 @@ jobs:
           cargo fetch --locked
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
-          mkdir -p packaging/out/cache packaging/out/tools release-linux
-          .venv/bin/python packaging/fetch_components.py \
-            --lock packaging/components.lock.json \
-            --cache packaging/out/cache \
-            --output packaging/out/tools
-          .venv/bin/python packaging/stage_spike.py \
-            --components packaging/out/tools \
+          mkdir -p release-linux
+          python3 packaging/stage_spike.py \
+            --engine rust \
             --output packaging/out/linux-stage \
             --data-dir /tmp/vidgrab-rel-data \
             --download-dir /tmp/vidgrab-rel-downloads
-          .venv/bin/python packaging/prepare_desktop.py \
+          python3 packaging/prepare_desktop.py \
             --bundle packaging/out/linux-stage \
             --target x86_64-unknown-linux-gnu
-          .venv/bin/python packaging/check_abi.py --tree packaging/out/linux-stage --max-glibc 2.39
+          python3 packaging/check_abi.py --tree packaging/out/linux-stage --max-glibc 2.39
           APPIMAGE_EXTRACT_AND_RUN=1 npx --prefix desktop tauri build --no-sign --config "$PWD/packaging/ubuntu24.bundle.json" --bundles deb,rpm,appimage
           APPDIR=$(find target/release/bundle/appimage -maxdepth 1 -name "*.AppDir" | head -n 1)
           RAW_APPIMAGE=$(find target/release/bundle/appimage -maxdepth 1 -name "*.AppImage" | head -n 1)
-          .venv/bin/python packaging/prepare_appimage.py \
+          python3 packaging/prepare_appimage.py \
             --appdir "$APPDIR" \
             --bundle packaging/out/linux-stage \
             --output packaging/out/final.AppDir \
@@ -150,14 +144,14 @@ jobs:
           DEB_PATH=$(find target/release/bundle/deb -name "*.deb" | head -n 1)
           RPM_PATH=$(find target/release/bundle/rpm -name "*.rpm" | head -n 1)
           APPIMAGE_PATH="packaging/out/VidGrab-final.AppImage"
-          .venv/bin/python tests/check_linux_package.py --deb "$DEB_PATH"
-          .venv/bin/python tests/check_rpm_package.py --rpm "$RPM_PATH" --max-glibc 2.39
-          .venv/bin/python tests/check_appimage_package.py --appimage "$APPIMAGE_PATH" --max-glibc 2.39
+          python3 tests/check_linux_package.py --deb "$DEB_PATH"
+          python3 tests/check_rpm_package.py --rpm "$RPM_PATH" --max-glibc 2.39
+          python3 tests/check_appimage_package.py --appimage "$APPIMAGE_PATH" --max-glibc 2.39
           cp "$DEB_PATH" "release-linux/VidGrab_${{ steps.meta.outputs.version }}_amd64.deb"
           cp "$RPM_PATH" "release-linux/VidGrab_${{ steps.meta.outputs.version }}-1.x86_64.rpm"
           cp "$APPIMAGE_PATH" "release-linux/VidGrab_${{ steps.meta.outputs.version }}_amd64.AppImage"
           BUNDLE_TAR="release-linux/vidgrab-engine-${{ steps.meta.outputs.version }}-linux-x86_64.tar.gz"
-          BUNDLE_META=$(.venv/bin/python packaging/release_manifest.py bundle \
+          BUNDLE_META=$(python3 packaging/release_manifest.py bundle \
             --engine-dir packaging/out/linux-stage/engine \
             --out "$BUNDLE_TAR" \
             --format tar.gz)
@@ -166,7 +160,7 @@ jobs:
           if [ -n "${VIDGRAB_UPDATE_SIGNING_PRIVATE_KEY:-}" ]; then
             BASE_URL="${{ vars.VIDGRAB_RELEASE_BASE_URL || format('{0}/{1}/releases/latest/download', github.server_url, github.repository) }}"
             BASE_URL="${BASE_URL%/}"
-            .venv/bin/python packaging/release_manifest.py sign \
+            python3 packaging/release_manifest.py sign \
               --version "${{ steps.meta.outputs.version }}" \
               --channel "${{ steps.meta.outputs.channel }}" \
               --platform linux-x86_64 \
@@ -188,11 +182,9 @@ jobs:
     needs: build-linux
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: uv sync --locked --group packaging
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -200,7 +192,7 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Windows desktop, NSIS installer & update bundle
+      - name: Build Windows desktop, NSIS installer & Pure-Rust update bundle
         shell: pwsh
         env:
           VIDGRAB_UPDATE_PUBLIC_KEY: ${{ vars.VIDGRAB_UPDATE_PUBLIC_KEY }}
@@ -220,17 +212,13 @@ jobs:
           cargo fetch --locked
           npm --prefix desktop ci --ignore-scripts
           npm --prefix desktop run build
-          New-Item -ItemType Directory -Force -Path packaging/out/cache, packaging/out/tools, release-windows | Out-Null
-          .venv/Scripts/python.exe packaging/fetch_components.py `
-            --lock packaging/windows.components.lock.json `
-            --cache packaging/out/cache `
-            --output packaging/out/tools
-          .venv/Scripts/python.exe packaging/stage_spike.py `
-            --components packaging/out/tools `
+          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+          python packaging/stage_spike.py `
+            --engine rust `
             --output packaging/out/win-stage `
             --data-dir C:\Temp\vidgrab-rel-data `
             --download-dir C:\Temp\vidgrab-rel-downloads
-          .venv/Scripts/python.exe packaging/prepare_desktop.py `
+          python packaging/prepare_desktop.py `
             --bundle packaging/out/win-stage `
             --target x86_64-pc-windows-msvc
           $winBundleConfig = (Resolve-Path "packaging/windows.bundle.json").Path
@@ -240,7 +228,7 @@ jobs:
           $nsis = Get-ChildItem -Path target/release/bundle/nsis -Filter "*.exe" | Select-Object -First 1
           Copy-Item $nsis.FullName "release-windows/VidGrab_${ver}_x64-setup.exe"
           $bundleZip = "release-windows/vidgrab-engine-${ver}-windows-x64.zip"
-          $bundleMeta = (.venv/Scripts/python.exe packaging/release_manifest.py bundle `
+          $bundleMeta = (python packaging/release_manifest.py bundle `
             --engine-dir packaging/out/win-stage/engine `
             --out "$bundleZip" `
             --format zip | Out-String) | ConvertFrom-Json
@@ -248,7 +236,7 @@ jobs:
             $baseUrl = "${{ vars.VIDGRAB_RELEASE_BASE_URL }}"
             if (-not $baseUrl) { $baseUrl = "${{ github.server_url }}/${{ github.repository }}/releases/latest/download" }
             $baseUrl = $baseUrl.TrimEnd('/')
-            .venv/Scripts/python.exe packaging/release_manifest.py sign `
+            python packaging/release_manifest.py sign `
               --version "$ver" `
               --channel "$chan" `
               --platform windows-x64 `

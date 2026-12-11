@@ -18,11 +18,25 @@ export interface ApplicationStatus {
   shortcut?: string;
 }
 
+export interface BrowserTargetStatus {
+  id: string;
+  name: string;
+  family: 'chromium' | 'firefox' | string;
+  installed: boolean;
+  state: 'missing' | 'registered' | 'conflict';
+  manifest_path: string;
+  sandboxed?: string | null;
+}
+
 export interface BrowserConnection {
   enabled: boolean;
   bridge_ready: boolean;
   chrome: 'missing' | 'registered' | 'conflict';
   firefox: 'missing' | 'registered' | 'conflict';
+  browsers?: BrowserTargetStatus[];
+  chrome_origin?: string;
+  firefox_id?: string;
+  custom_chrome_origins?: string[];
 }
 
 export interface UpdateLastCheck {
@@ -74,11 +88,13 @@ export interface LegacyConfigImport {
 
 export interface Snapshot {
   state: 'starting' | 'ready' | 'recovering' | 'failed';
+  engine_mode?: 'rust-embedded' | 'external' | string;
   tray_available: boolean;
   downloads_active?: boolean;
   supervisor_pid?: number;
   engine_pid?: number | null;
   engine_generation?: number;
+  last_browser_handshake?: number | null;
   app_version?: string;
   engine_bundle_version?: string;
   rollback_notice?: string | null;
@@ -113,11 +129,40 @@ export interface UrlListImport {
   truncated: boolean;
 }
 
+export interface ManagedToolInfo {
+  id: 'yt-dlp' | 'ffmpeg' | string;
+  name: string;
+  description: string;
+  installed: boolean;
+  managed: boolean;
+  source: 'managed' | 'bundled' | 'system' | 'missing' | string;
+  version?: string | null;
+  path?: string | null;
+  download_size_hint: string;
+  license: string;
+  supported_on_platform: boolean;
+}
+
+export interface ToolsStatusSnapshot {
+  tools_dir: string;
+  platform: string;
+  tools: ManagedToolInfo[];
+}
+
+export interface ToolProgressEvent {
+  tool: string;
+  stage: 'resolving' | 'downloading' | 'verifying' | 'extracting' | 'ready' | 'error' | string;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  message: string;
+}
+
 export interface FullDiagnosticsReport {
   supervisor: Snapshot & { error?: string };
   engine: (DiagnosticsSnapshot & { error?: string }) | { error: string };
   desktop_preferences: DesktopPreferences;
   updates?: UpdateStatus;
+  optional_tools?: ToolsStatusSnapshot;
   browser_connection?: BrowserConnection;
   browser_connection_error?: string;
   application?: ApplicationStatus;
@@ -187,8 +232,42 @@ export function exportDiagnosticsFile(): Promise<string | null> {
   return invoke<string | null>('export_diagnostics_file');
 }
 
+export function getOptionalToolsStatus(): Promise<ToolsStatusSnapshot> {
+  return invoke<ToolsStatusSnapshot>('tools_status');
+}
+
+export function installOptionalTool(tool: 'yt-dlp' | 'ffmpeg' | 'all'): Promise<ToolsStatusSnapshot> {
+  return invoke<ToolsStatusSnapshot>('install_optional_tool', { tool });
+}
+
+export function removeOptionalTool(tool: 'yt-dlp' | 'ffmpeg'): Promise<ToolsStatusSnapshot> {
+  return invoke<ToolsStatusSnapshot>('remove_optional_tool', { tool });
+}
+
 export function setBrowserConnectionNative(enabled: boolean): Promise<BrowserConnection> {
   return invoke<BrowserConnection>('set_browser_connection', { enabled });
+}
+
+export function connectSelectedBrowsersNative(
+  browsers?: string[],
+  customChromeIds?: string[],
+): Promise<BrowserConnection> {
+  return invoke<BrowserConnection>('connect_selected_browsers', {
+    browsers: browsers ?? null,
+    customChromeIds: customChromeIds ?? null,
+  });
+}
+
+export function detectBrowsersNative(): Promise<{
+  browsers: BrowserTargetStatus[];
+  chrome_origin: string;
+  firefox_id: string;
+}> {
+  return invoke('detect_browsers');
+}
+
+export function revealExtensionFolderNative(): Promise<string> {
+  return invoke<string>('reveal_extension_folder');
 }
 
 export function installAppImageNative(): Promise<ApplicationStatus> {

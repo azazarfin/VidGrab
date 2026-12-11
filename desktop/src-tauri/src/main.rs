@@ -726,6 +726,26 @@ async fn open_download(job_id: String, state: State<'_, DesktopState>) -> Result
     }
 }
 
+fn bundled_tool_dirs(config: &Config) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = config.engine.parent() {
+        let internal = parent.join("_internal/tools");
+        if internal.is_dir() {
+            dirs.push(internal);
+        }
+        if parent.is_dir() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(parent) = config.app.parent() {
+        let app_tools = parent.join("tools");
+        if app_tools.is_dir() && !dirs.contains(&app_tools) {
+            dirs.push(app_tools);
+        }
+    }
+    dirs
+}
+
 fn collect_diagnostics_report(
     config: &Config,
     tray: bool,
@@ -740,11 +760,16 @@ fn collect_diagnostics_report(
     let engine_log_tail = vidgrab_supervisor::read_redacted_engine_log_tail(&config.data_dir);
     let update_info = command(config, "update.status", Default::default())
         .unwrap_or_else(|err| json!({"error": err}));
+    let optional_tools = vidgrab_supervisor::tool_manager::inspect_tools(
+        &config.data_dir,
+        &bundled_tool_dirs(config),
+    );
     let mut report = json!({
         "supervisor": supervisor_status,
         "engine": engine_diagnostics,
         "desktop_preferences": preferences_payload(&prefs, tray, registration),
         "updates": update_info,
+        "optional_tools": optional_tools,
         "engine_log_tail": engine_log_tail,
     });
     if let Some(registration) = registration.as_ref() {
@@ -760,6 +785,83 @@ fn collect_diagnostics_report(
         }
     }
     report
+}
+
+#[tauri::command]
+async fn tools_status(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let config = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = vidgrab_supervisor::tool_manager::inspect_tools(
+            &config.data_dir,
+            &bundled_tool_dirs(&config),
+        );
+        Ok(json!(snap))
+    })
+    .await
+    .map_err(|_| "Failed inspecting optional tools".to_owned())?
+}
+
+#[tauri::command]
+async fn install_optional_tool(
+    app: tauri::AppHandle,
+    tool: String,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    let config = state.config.clone();
+    let data_dir = config.data_dir.clone();
+    let targets: Vec<&str> = match tool.as_str() {
+        "yt-dlp" => vec!["yt-dlp"],
+        "ffmpeg" => vec!["ffmpeg"],
+        "all" => vec!["yt-dlp", "ffmpeg"],
+        _ => return Err(format!("Unsupported optional tool '{tool}'")),
+    };
+
+    for target in targets {
+        let app_handle = app.clone();
+        match target {
+            "yt-dlp" => {
+                vidgrab_supervisor::tool_manager::install_ytdlp(&data_dir, move |event| {
+                    let _ = app_handle.emit("vidgrab://tool-install-progress", &event);
+                })
+                .await?;
+            }
+            "ffmpeg" => {
+                vidgrab_supervisor::tool_manager::install_ffmpeg(&data_dir, move |event| {
+                    let _ = app_handle.emit("vidgrab://tool-install-progress", &event);
+                })
+                .await?;
+            }
+            _ => {}
+        }
+    }
+
+    let refresh_config = config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = v1_command(&refresh_config, "diagnostics.get", json!({}));
+        let snap = vidgrab_supervisor::tool_manager::inspect_tools(
+            &refresh_config.data_dir,
+            &bundled_tool_dirs(&refresh_config),
+        );
+        Ok(json!(snap))
+    })
+    .await
+    .map_err(|_| "Failed refreshing optional tool status".to_owned())?
+}
+
+#[tauri::command]
+async fn remove_optional_tool(tool: String, state: State<'_, DesktopState>) -> Result<Value, String> {
+    let config = state.config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        vidgrab_supervisor::tool_manager::remove_managed_tool(&config.data_dir, &tool)?;
+        let _ = v1_command(&config, "diagnostics.get", json!({}));
+        let snap = vidgrab_supervisor::tool_manager::inspect_tools(
+            &config.data_dir,
+            &bundled_tool_dirs(&config),
+        );
+        Ok(json!(snap))
+    })
+    .await
+    .map_err(|_| "Failed removing optional tool".to_owned())?
 }
 
 #[tauri::command]
@@ -911,6 +1013,85 @@ async fn set_browser_connection(enabled: bool, state: State<'_, DesktopState>) -
 }
 
 #[tauri::command]
+async fn connect_selected_browsers(
+    browsers: Option<Vec<String>>,
+    custom_chrome_ids: Option<Vec<String>>,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    let registration = state.registration.clone().ok_or("Browser connection controls require a packaged launch")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = registration.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
+        let status = installation::connect_selected(
+            &selected.0,
+            &selected.1,
+            browsers.as_deref(),
+            custom_chrome_ids.as_deref(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(json!(status))
+    })
+    .await
+    .map_err(|_| "Failed updating browser registrations".to_owned())?
+}
+
+#[tauri::command]
+async fn detect_browsers() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dirs = UserDirs::from_env().map_err(|error| error.to_string())?;
+        Ok(json!({
+            "browsers": installation::detect_browsers(&dirs),
+            "chrome_origin": installation::chrome_origin(),
+            "firefox_id": installation::firefox_id(),
+        }))
+    })
+    .await
+    .map_err(|_| "Browser detection failed".to_owned())?
+}
+
+#[tauri::command]
+fn parse_request_snippet(input: String) -> Option<Value> {
+    vidgrab_supervisor::parse_curl_command(&input).map(|parsed| json!(parsed))
+}
+
+#[tauri::command]
+async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<String, String> {
+    let app_dir = state.config.app.parent().map(PathBuf::from);
+    let candidate = [
+        app_dir.as_ref().map(|d| d.join("extension")),
+        app_dir.as_ref().and_then(|d| d.parent()).map(|d| d.join("share/vidgrab/extension")),
+        std::env::current_dir().ok().map(|d| d.join("extension")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_dir())
+    .ok_or_else(|| "Extension folder could not be located on disk; download the packaged extension archive from Releases.".to_owned())?;
+
+    let resolved = candidate.canonicalize().unwrap_or(candidate);
+    #[cfg(target_os = "linux")]
+    {
+        let uri = gio::File::for_path(&resolved).uri();
+        gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let normalized = vidgrab_supervisor::normalize_windows_shell_path(&resolved);
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = normalized.as_os_str().encode_wide().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL)
+        };
+        if result as isize <= 32 {
+            return Err("Could not open the extension folder".to_owned());
+        }
+    }
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn download_fixture(url: String, state: State<'_, DesktopState>) -> Result<Value, String> {
     let config = state.config.clone();
     let params = json!({"url": url}).as_object().unwrap().clone();
@@ -1038,6 +1219,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             protocol_request,
             companion_status,
             set_browser_connection,
+            connect_selected_browsers,
+            detect_browsers,
+            parse_request_snippet,
+            reveal_extension_folder,
             install_appimage,
             remove_application,
             open_software_manager,
@@ -1057,6 +1242,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_download,
             diagnostics_report,
             export_diagnostics_file,
+            tools_status,
+            install_optional_tool,
+            remove_optional_tool,
         ])
         .setup(move |app| {
             let mut tray_available = false;

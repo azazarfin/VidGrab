@@ -184,6 +184,8 @@ def run_download(
     resume_attempt: Optional[Dict[str, Any]] = None,
     referer: Optional[str] = None,
     credential_url: Optional[str] = None,
+    custom_headers: Optional[Dict[str, str]] = None,
+    allowed_header_hosts: Optional[List[str]] = None,
     format_intent: Optional[Dict[str, Any]] = None,
     transliterate_bangla_filenames: bool = True,
 ) -> Dict[str, Any]:
@@ -261,6 +263,10 @@ def run_download(
     for name, value in (("User-Agent", user_agent), ("Referer", referer)):
         if value:
             ydl_opts.setdefault('http_headers', {})[name] = value
+    if custom_headers:
+        for name, value in custom_headers.items():
+            if value:
+                ydl_opts.setdefault('http_headers', {})[name] = value
 
     if download_threads > 1:
         ydl_opts['concurrent_fragment_downloads'] = download_threads
@@ -368,8 +374,13 @@ def run_download(
         budget = None
         if resume_attempt is not None:
             from backend.services.request_network import install_request_budget
-            budget = install_request_budget(ydl, runtime, {"owner_id": resume_attempt["owner_id"],
-                "attempt_id": resume_attempt["id"]}, is_cancelled_cb or (lambda: False), credential_url=credential_url)
+            budget = install_request_budget(
+                ydl, runtime, {"owner_id": resume_attempt["owner_id"], "attempt_id": resume_attempt["id"]},
+                is_cancelled_cb or (lambda: False),
+                credential_url=credential_url,
+                allowed_header_hosts=allowed_header_hosts,
+                custom_header_names=list((custom_headers or {}).keys()),
+            )
             cleanup.callback(budget.close)
         if format_intent is not None and not audio_only and not is_playlist:
             from backend.services.format_selection import install_format_refresh

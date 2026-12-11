@@ -23,6 +23,8 @@ class Context:
     cookies: list = field(repr=False)
     user_agent: str | None = field(repr=False)
     referer: str | None = field(repr=False)
+    headers: dict = field(default_factory=dict, repr=False)
+    allowed_header_hosts: list = field(default_factory=list, repr=False)
 
 
 class CredentialStore:
@@ -72,7 +74,7 @@ class CredentialStore:
         try:
             if values["cookies"]:
                 validate_fresh_cookies(params.url, values["cookies"], self.clock())
-            elif not (params.user_agent or params.referer):
+            elif not (params.user_agent or params.referer or params.headers):
                 raise ValueError("An empty browser context has no request purpose")
         except ValueError as error:
             raise ControlError("BAD_REQUEST", 422, "Browser cookies must be fresh and belong to the selected media site") from error
@@ -81,8 +83,12 @@ class CredentialStore:
         expiry = min([self.clock() + params.ttl_seconds] + [cookie["expirationDate"] for cookie in values["cookies"]
                      if cookie.get("expirationDate")])
         reference = secrets.token_urlsafe(32)
-        self.contexts[reference] = Context(params.url, params.job_id, expiry, deepcopy(values["cookies"]),
-                                           params.user_agent, params.referer)
+        self.contexts[reference] = Context(
+            params.url, params.job_id, expiry, deepcopy(values["cookies"]),
+            params.user_agent, params.referer,
+            deepcopy(values.get("headers") or {}),
+            list(values.get("allowed_header_hosts") or []),
+        )
         result = {"reference": reference, "instance_id": self.owner.id, "expires_at": expiry}
         self.receipts[key] = identity, dict(result)
         self._schedule_expiry()
@@ -101,8 +107,15 @@ class CredentialStore:
         except ValueError as error:
             del self.contexts[reference]
             raise ControlError("AUTH_CONTEXT_EXPIRED", 410, "Share fresh browser cookies before continuing") from error
-        return {"identity": reference, "cookies": deepcopy(context.cookies), "scope_url": context.url,
-                "user_agent": context.user_agent, "referer": context.referer}
+        return {
+            "identity": reference,
+            "cookies": deepcopy(context.cookies),
+            "scope_url": context.url,
+            "user_agent": context.user_agent,
+            "referer": context.referer,
+            "headers": deepcopy(context.headers),
+            "allowed_header_hosts": list(context.allowed_header_hosts),
+        }
 
     def close(self):
         if self.expiry_handle is not None:

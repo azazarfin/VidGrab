@@ -70,7 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::current_exe()?.parent().ok_or("Missing install directory")?.join("host-config.json")
     };
     let config = HostConfig::load(&config_path)?;
-    let chrome = arguments.first().is_some_and(|arg| arg == config.chrome_origin());
+    let chrome = arguments
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| config.allows_chrome_origin(&config_path, arg));
     let firefox = arguments.len() >= 2 && PathBuf::from(&arguments[0]).is_absolute() && arguments[1] == config.firefox_id();
     let mut output = io::stdout().lock();
     if !chrome && !firefox {

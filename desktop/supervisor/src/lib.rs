@@ -13,6 +13,7 @@ pub mod legacy;
 pub mod protocol;
 pub mod transport;
 pub mod updates;
+pub use vidgrab_engine::{parse_curl_command, tool_manager, ParsedRequestSnippet};
 
 use engine::Engine;
 use serde::Deserialize;
@@ -304,6 +305,7 @@ pub struct Owner {
     listener: Listener,
     engine: Engine,
     stop: Arc<AtomicBool>,
+    last_browser_handshake: Option<u64>,
 }
 
 impl Owner {
@@ -342,7 +344,7 @@ impl Owner {
             // Orphaned descendants become reappable children of this Linux owner.
             if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) } == -1 { return Err(io::Error::last_os_error()); }
         }
-        Ok(Some(Self { _lock: lock, config, listener, engine: Engine::new(), stop: Arc::new(AtomicBool::new(false)) }))
+        Ok(Some(Self { _lock: lock, config, listener, engine: Engine::new(), stop: Arc::new(AtomicBool::new(false)), last_browser_handshake: None }))
     }
 
     pub fn stop_handle(&self) -> Arc<AtomicBool> { self.stop.clone() }
@@ -358,6 +360,19 @@ impl Owner {
                         if !transport::same_user(&connection)? { return Ok(()); }
                         let request: protocol::Request = match protocol::read_message(&mut connection)? {
                             Some(value) => value, None => return Ok(()),
+                        };
+                        if request.id == "native-handshake" {
+                            self.last_browser_handshake = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs());
+                        }
+                        let handshake_ts = self.last_browser_handshake;
+                        let with_handshake = |mut data: serde_json::Value| {
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert("last_browser_handshake".into(), serde_json::json!(handshake_ts));
+                            }
+                            data
                         };
                         let response = if let Err(code) = request.validate(false) {
                             protocol::failure(Some(&request.id), code)
@@ -486,12 +501,12 @@ impl Owner {
                                 }
                             }
                         } else if request.op == "status" && self.engine.state != "ready" {
-                            protocol::success(&request, self.engine.snapshot(&self.config.data_dir))
+                            protocol::success(&request, with_handshake(self.engine.snapshot(&self.config.data_dir)))
                         } else if request.op == "v1.request" && self.engine.state == "ready" && !self.engine.supports_protocol(1) {
                             protocol::failure(Some(&request.id), "APP_INCOMPATIBLE")
                         } else {
                             match self.engine.request(&request.op, &request.params, &self.config.data_dir) {
-                                Ok(data) => protocol::success(&request, data),
+                                Ok(data) => protocol::success(&request, if request.op == "status" { with_handshake(data) } else { data }),
                                 Err(_) => protocol::failure(Some(&request.id), "ENGINE_UNAVAILABLE"),
                             }
                         };
@@ -549,5 +564,79 @@ mod tests {
         assert_eq!(tail[49], "ERROR failed downloading বাংলা.mp4");
         assert!(tail.iter().all(|line| !line.contains("secret-tok") && !line.contains("supersecret") && !line.contains("https://")));
         assert!(tail[0].contains("[redacted URL]") && tail[0].contains("Bearer [redacted]") && tail[0].contains("token=[redacted]"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_rust_engine_serves_v1_and_tracks_browser_handshake() {
+        let root = std::env::temp_dir().join(format!("vidgrab-embedded-rust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let download_dir = root.join("downloads");
+        fs::create_dir_all(&download_dir).unwrap();
+        let config = Config {
+            app: root.join("vidgrab-desktop"),
+            engine: PathBuf::from("builtin"),
+            data_dir: data_dir.clone(),
+            download_dir,
+            chrome_origin: installation::CHROME_ORIGIN.into(),
+            firefox_id: installation::FIREFOX_ID.into(),
+        };
+        let owner = Owner::start(config.clone()).unwrap().expect("owner acquired");
+        let stop = owner.stop_handle();
+        let handle = std::thread::spawn(move || owner.run(|_| {}));
+
+        // Wait briefly for in-process Rust engine to reach ready state (usually <10ms).
+        let mut ready = false;
+        for _ in 0..40 {
+            let req = protocol::Request {
+                spike_version: 1,
+                id: "desktop-status".into(),
+                op: "status".into(),
+                params: Default::default(),
+            };
+            if let Ok(resp) = transport::call(&config, &req) {
+                if resp["data"]["state"] == "ready" && resp["data"]["engine_mode"] == "rust-embedded" {
+                    assert!(resp["data"]["last_browser_handshake"].is_null());
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready, "Embedded Rust engine should start immediately");
+
+        // Simulate native-host handshake and verify live timestamp tracking.
+        let hs = protocol::Request {
+            spike_version: 1,
+            id: "native-handshake".into(),
+            op: "status".into(),
+            params: Default::default(),
+        };
+        let hs_resp = transport::call(&config, &hs).unwrap();
+        assert!(hs_resp["data"]["last_browser_handshake"].as_u64().is_some());
+
+        // Issue a v1 capabilities.get request through the supervisor directly to embedded Rust engine.
+        let v1_req = protocol::Request {
+            spike_version: 1,
+            id: "v1-cap".into(),
+            op: "v1.request".into(),
+            params: serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "v1-cap",
+                "operation": "capabilities.get",
+                "params": {}
+            }).as_object().unwrap().clone(),
+        };
+        let v1_resp = transport::call(&config, &v1_req).unwrap();
+        assert_eq!(v1_resp["ok"], true);
+        assert_eq!(v1_resp["data"]["ok"], true);
+        let features = v1_resp["data"]["data"]["features"].as_array().unwrap();
+        assert!(features.iter().any(|f| f == "engine.rust"));
+        assert!(features.iter().any(|f| f == "auth.custom_headers"));
+
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

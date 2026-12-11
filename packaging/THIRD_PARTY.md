@@ -1,17 +1,16 @@
 # VidGrab Third-Party Software Notices and Component Provenance
 
-VidGrab's own source code (desktop application, supervisor, native messaging bridge, browser extension, and Python backend orchestration) is licensed under the MIT License (see the bundled `LICENSE` file).
+VidGrab's own source code (desktop application, Pure-Rust download engine, supervisor, native messaging bridge, browser extension, and optional legacy Python backend) is licensed under the MIT License (see the bundled `LICENSE` file).
 
-Release packages (`.deb`, Linux AppImage, Windows per-user NSIS installer, and signed engine update bundles) bundle and redistribute the third-party components listed below. Notices in this directory (`LICENSE`, `THIRD_PARTY.md`, `GPLv3.ffmpeg.txt`, and `FONTS_LICENSE.txt` / `extension/fonts/LICENSE.txt`) are staged into every package and verified by SHA-256 during signed updates.
+Release packages (`.deb`, `.rpm`, Linux AppImage, Windows per-user NSIS installer, and signed engine update bundles) ship the lightweight Pure-Rust `vidgrab-engine` (native multi-connection HTTP + HLS `.m3u8`/AES-128 + SQLite queue + volatile Bearer/custom-header auth) with optional on-demand download of `yt-dlp` and `FFmpeg` directly from VidGrab Diagnostics. Notices in this directory (`LICENSE`, `THIRD_PARTY.md`, `GPLv3.ffmpeg.txt`, and `FONTS_LICENSE.txt` / `extension/fonts/LICENSE.txt`) are staged into every package and verified by SHA-256 during signed updates.
 
 ---
 
-## 1. Python & Locked Python Packages (`uv.lock`)
+## 1. Pure-Rust Engine (`vidgrab-engine`) & Optional Legacy Python Backend
 
-- **CPython (Python 3.11+ embedded runtime):** Python Software Foundation License Version 2 (<https://docs.python.org/3/license.html>).
-- **yt-dlp (`2026.6.9`):** Upstream source code is dedicated to the public domain under The Unlicense (<https://github.com/yt-dlp/yt-dlp>); upstream package metadata and license notices are retained in PyInstaller metadata.
-- **yt-dlp-ejs (`0.8.0`):** MIT License (<https://github.com/yt-dlp/yt-dlp-ejs>); matching scripts and package metadata are retained.
-- **Locked Python dependencies (`uv.lock`):** FastAPI (MIT), Uvicorn (BSD-3-Clause), Pydantic & pydantic-settings (MIT), Starlette (BSD-3-Clause), aiosqlite (MIT), httpx (BSD-3-Clause), websockets (BSD-3-Clause), certifi (MPL-2.0), packaging (Apache-2.0 OR BSD-2-Clause), and PyInstaller bootloader/freeze runtime (GPLv2 with PyInstaller exception permitting freezing independent applications).
+- **Pure-Rust Download Engine (`engine/`, `Cargo.lock`):** Built with `tokio` (MIT), `reqwest` + `rustls` (MIT/Apache-2.0/ISC), `rusqlite` with bundled SQLite (MIT + Public Domain SQLite), `flate2` (MIT/Apache-2.0), `aes`/`cbc` (MIT/Apache-2.0), `sha2` (MIT/Apache-2.0), and `uuid`/`chrono`/`url` (MIT/Apache-2.0).
+- **Optional On-Demand `yt-dlp`:** Downloaded on user request with SHA-256 verification against upstream `SHA2-256SUMS` from official `yt-dlp/yt-dlp` releases (The Unlicense, <https://github.com/yt-dlp/yt-dlp>).
+- **Legacy Python Backend (`uv.lock`, opt-in `--engine python`):** CPython (PSF-2.0), FastAPI (MIT), Uvicorn (BSD-3-Clause), Pydantic (MIT), aiosqlite (MIT), httpx (BSD-3-Clause), and PyInstaller (GPLv2 with freeze exception).
 
 ## 2. JavaScript Runtime (`Deno`)
 

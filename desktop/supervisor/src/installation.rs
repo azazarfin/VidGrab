@@ -219,9 +219,21 @@ pub fn unregister(dirs: &UserDirs) -> io::Result<usize> {
     Ok(owned.len())
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestState { Missing, Registered, Conflict }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BrowserTargetStatus {
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    pub installed: bool,
+    pub state: ManifestState,
+    pub manifest_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandboxed: Option<String>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct ConnectionStatus {
@@ -229,23 +241,294 @@ pub struct ConnectionStatus {
     pub bridge_ready: bool,
     pub chrome: ManifestState,
     pub firefox: ManifestState,
+    #[serde(default)]
+    pub browsers: Vec<BrowserTargetStatus>,
+    pub chrome_origin: String,
+    pub firefox_id: String,
+    #[serde(default)]
+    pub custom_chrome_origins: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ConnectionPreference { connection_version: u32, enabled: bool }
+struct ConnectionPreference {
+    connection_version: u32,
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom_chrome_origins: Vec<String>,
+}
+
+fn load_connection_preference(path: &Path) -> io::Result<ConnectionPreference> {
+    check_destination(path)?;
+    if !path.exists() {
+        return Ok(ConnectionPreference {
+            connection_version: 1,
+            enabled: true,
+            custom_chrome_origins: Vec::new(),
+        });
+    }
+    let preference: ConnectionPreference = serde_json::from_slice(&fs::read(path)?).map_err(invalid_data)?;
+    if preference.connection_version != 1 {
+        return Err(invalid_data("Unsupported browser connection preference"));
+    }
+    Ok(preference)
+}
 
 fn connection_enabled(path: &Path) -> io::Result<bool> {
-    check_destination(path)?;
-    if !path.exists() { return Ok(true); }
-    let preference: ConnectionPreference = serde_json::from_slice(&fs::read(path)?).map_err(invalid_data)?;
-    if preference.connection_version != 1 { return Err(invalid_data("Unsupported browser connection preference")); }
-    Ok(preference.enabled)
+    Ok(load_connection_preference(path)?.enabled)
+}
+
+pub fn normalize_chrome_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return None; }
+    let id = trimmed
+        .strip_prefix("chrome-extension://")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        Some(format!("chrome-extension://{id}/"))
+    } else {
+        None
+    }
+}
+
+struct BrowserSpec {
+    id: &'static str,
+    name: &'static str,
+    firefox: bool,
+    sandboxed: Option<&'static str>,
+    config_root: PathBuf,
+    manifest_path: PathBuf,
+    binaries: &'static [&'static str],
+}
+
+fn binary_on_path(names: &[&str]) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else { return false; };
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            if dir.join(name).is_file() { return true; }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
+    let file = format!("{HOST_NAME}.json");
+    vec![
+        BrowserSpec {
+            id: "chrome",
+            name: "Google Chrome",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.config_home.join("google-chrome"),
+            manifest_path: dirs.config_home.join("google-chrome/NativeMessagingHosts").join(&file),
+            binaries: &["google-chrome", "google-chrome-stable"],
+        },
+        BrowserSpec {
+            id: "chromium",
+            name: "Chromium",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.config_home.join("chromium"),
+            manifest_path: dirs.config_home.join("chromium/NativeMessagingHosts").join(&file),
+            binaries: &["chromium", "chromium-browser"],
+        },
+        BrowserSpec {
+            id: "brave",
+            name: "Brave Browser",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.config_home.join("BraveSoftware/Brave-Browser"),
+            manifest_path: dirs.config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&file),
+            binaries: &["brave-browser", "brave"],
+        },
+        BrowserSpec {
+            id: "edge",
+            name: "Microsoft Edge",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.config_home.join("microsoft-edge"),
+            manifest_path: dirs.config_home.join("microsoft-edge/NativeMessagingHosts").join(&file),
+            binaries: &["microsoft-edge", "microsoft-edge-stable"],
+        },
+        BrowserSpec {
+            id: "vivaldi",
+            name: "Vivaldi",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.config_home.join("vivaldi"),
+            manifest_path: dirs.config_home.join("vivaldi/NativeMessagingHosts").join(&file),
+            binaries: &["vivaldi", "vivaldi-stable"],
+        },
+        BrowserSpec {
+            id: "firefox",
+            name: "Mozilla Firefox",
+            firefox: true,
+            sandboxed: None,
+            config_root: dirs.home.join(".mozilla"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &["firefox"],
+        },
+        BrowserSpec {
+            id: "firefox_flatpak",
+            name: "Firefox (Flatpak)",
+            firefox: true,
+            sandboxed: Some("flatpak"),
+            config_root: dirs.home.join(".var/app/org.mozilla.firefox"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "zen",
+            name: "Zen Browser",
+            firefox: true,
+            sandboxed: None,
+            config_root: dirs.home.join(".zen"),
+            manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
+            binaries: &["zen-browser", "zen"],
+        },
+        BrowserSpec {
+            id: "librewolf",
+            name: "LibreWolf",
+            firefox: true,
+            sandboxed: None,
+            config_root: dirs.home.join(".librewolf"),
+            manifest_path: dirs.home.join(".librewolf/native-messaging-hosts").join(&file),
+            binaries: &["librewolf"],
+        },
+    ]
+}
+
+#[cfg(windows)]
+fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
+    vec![
+        BrowserSpec {
+            id: "chrome",
+            name: "Google Chrome",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.data_home.join(r"Google\Chrome\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "brave",
+            name: "Brave Browser",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.data_home.join(r"BraveSoftware\Brave-Browser\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "edge",
+            name: "Microsoft Edge",
+            firefox: false,
+            sandboxed: None,
+            config_root: dirs.data_home.join(r"Microsoft\Edge\User Data"),
+            manifest_path: dirs.bridge_dir().join("chrome.json"),
+            binaries: &[],
+        },
+        BrowserSpec {
+            id: "firefox",
+            name: "Mozilla Firefox",
+            firefox: true,
+            sandboxed: None,
+            config_root: dirs.home.join(r"AppData\Roaming\Mozilla\Firefox"),
+            manifest_path: dirs.bridge_dir().join("firefox.json"),
+            binaries: &[],
+        },
+    ]
+}
+
+pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
+    let native = dirs.bridge_dir().join(native_name());
+    let custom_origins = load_connection_preference(&dirs.connection_path())
+        .map(|p| p.custom_chrome_origins)
+        .unwrap_or_default();
+    browser_specs(dirs)
+        .into_iter()
+        .map(|spec| {
+            let installed = spec.config_root.is_dir() || binary_on_path(spec.binaries);
+            let state = if !spec.manifest_path.exists() {
+                ManifestState::Missing
+            } else if owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &custom_origins).unwrap_or(false) {
+                ManifestState::Registered
+            } else {
+                ManifestState::Conflict
+            };
+            BrowserTargetStatus {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                family: if spec.firefox { "firefox".to_owned() } else { "chromium".to_owned() },
+                installed,
+                state,
+                manifest_path: spec.manifest_path.to_string_lossy().into_owned(),
+                sandboxed: spec.sandboxed.map(str::to_owned),
+            }
+        })
+        .collect()
+}
+
+pub fn connect_selected(
+    layout: &Layout,
+    dirs: &UserDirs,
+    browser_ids: Option<&[String]>,
+    extra_chrome_ids: Option<&[String]>,
+) -> io::Result<ConnectionStatus> {
+    check_bridge(dirs)?;
+    let mut pref = load_connection_preference(&dirs.connection_path())?;
+    if let Some(raw_ids) = extra_chrome_ids {
+        let mut normalized = Vec::new();
+        for raw in raw_ids {
+            if let Some(origin) = normalize_chrome_origin(raw) {
+                if origin != chrome_origin() && !normalized.contains(&origin) {
+                    normalized.push(origin);
+                }
+            }
+        }
+        pref.custom_chrome_origins = normalized;
+    }
+    pref.enabled = true;
+
+    let config = bridge_config(layout, dirs)?;
+    let native = dirs.bridge_dir().join(native_name());
+    write_bridge(layout, dirs, &config)?;
+    atomic_write(&dirs.connection_path(), &json_bytes(&pref)?, 0o600)?;
+
+    let specs = browser_specs(dirs);
+    let mut written_paths = std::collections::HashSet::new();
+    for spec in &specs {
+        let selected = match browser_ids {
+            Some(ids) => ids.iter().any(|id| id == spec.id),
+            None => spec.id == "chrome" || spec.id == "firefox" || spec.config_root.is_dir() || binary_on_path(spec.binaries),
+        };
+        if !selected || !written_paths.insert(spec.manifest_path.clone()) {
+            continue;
+        }
+        check_destination(&spec.manifest_path)?;
+        if spec.manifest_path.exists()
+            && !owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &pref.custom_chrome_origins)?
+            && !owned_manifest(&spec.manifest_path, &native, spec.firefox)?
+        {
+            return Err(permission_denied("An existing browser host manifest belongs to another installation"));
+        }
+        private_directory(spec.manifest_path.parent().unwrap())?;
+        let payload = manifest_with_origins(&native, spec.firefox, &pref.custom_chrome_origins);
+        atomic_write(&spec.manifest_path, &json_bytes(&payload)?, 0o600)?;
+    }
+
+    #[cfg(windows)]
+    crate::windows::registry::publish(&manifests(dirs))?;
+
+    connection_status(layout, dirs)
 }
 
 pub fn connection_status(layout: &Layout, dirs: &UserDirs) -> io::Result<ConnectionStatus> {
     check_bridge(dirs)?;
-    let enabled = connection_enabled(&dirs.connection_path())?;
+    let pref = load_connection_preference(&dirs.connection_path())?;
+    let enabled = pref.enabled;
     let native = dirs.bridge_dir().join(native_name());
     let config = if dirs.config_path().exists() { Some(InstalledConfig::load(&dirs.config_path())?) } else { None };
     let bridge_ready = config.is_some_and(|config| config.app == layout.app)
@@ -253,7 +536,7 @@ pub fn connection_status(layout: &Layout, dirs: &UserDirs) -> io::Result<Connect
     let states = manifests(dirs).into_iter().map(|(path, firefox)| {
         check_destination(&path)?;
         Ok(if !path.exists() { ManifestState::Missing }
-            else if owned_manifest(&path, &native, firefox)? { ManifestState::Registered }
+            else if owned_manifest_with_origins(&path, &native, firefox, &pref.custom_chrome_origins)? { ManifestState::Registered }
             else { ManifestState::Conflict })
     }).collect::<io::Result<Vec<_>>>()?;
     #[cfg(windows)]
@@ -266,30 +549,52 @@ pub fn connection_status(layout: &Layout, dirs: &UserDirs) -> io::Result<Connect
         }).collect::<Vec<_>>()
     };
     let mut states = states.into_iter();
-    Ok(ConnectionStatus { enabled, bridge_ready, chrome: states.next().unwrap(), firefox: states.next().unwrap() })
+    let browsers = detect_browsers(dirs);
+    Ok(ConnectionStatus {
+        enabled,
+        bridge_ready,
+        chrome: states.next().unwrap(),
+        firefox: states.next().unwrap(),
+        browsers,
+        chrome_origin: chrome_origin().to_owned(),
+        firefox_id: firefox_id().to_owned(),
+        custom_chrome_origins: pref.custom_chrome_origins,
+    })
 }
 
 pub fn connect(layout: &Layout, dirs: &UserDirs) -> io::Result<InstalledConfig> {
     check_bridge(dirs)?;
-    // Refuse an unsafe preference before register() writes any package files.
-    connection_enabled(&dirs.connection_path())?;
+    let mut pref = load_connection_preference(&dirs.connection_path())?;
+    pref.enabled = true;
     let config = register(layout, dirs)?;
-    atomic_write(&dirs.connection_path(), &json_bytes(&ConnectionPreference { connection_version: 1, enabled: true })?, 0o600)?;
+    atomic_write(&dirs.connection_path(), &json_bytes(&pref)?, 0o600)?;
     Ok(config)
 }
 
 pub fn disconnect(dirs: &UserDirs) -> io::Result<usize> {
     check_bridge(dirs)?;
-    connection_enabled(&dirs.connection_path())?;
+    let mut pref = load_connection_preference(&dirs.connection_path())?;
     let owned = owned_registrations(dirs)?;
+    let native = dirs.bridge_dir().join(native_name());
+    // Also remove owned manifests from extra detected Chromium/Gecko browsers.
+    let mut extra_owned = Vec::new();
+    for spec in browser_specs(dirs) {
+        if !owned.contains(&spec.manifest_path) && spec.manifest_path.exists() {
+            if owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &pref.custom_chrome_origins).unwrap_or(false) {
+                extra_owned.push(spec.manifest_path);
+            }
+        }
+    }
     private_directory(&dirs.bridge_dir())?;
+    pref.enabled = false;
     // Persist revocation before removing manifests. An interrupted removal must
     // not let a remaining host or the next launch enable browser access again.
-    atomic_write(&dirs.connection_path(), &json_bytes(&ConnectionPreference { connection_version: 1, enabled: false })?, 0o600)?;
+    atomic_write(&dirs.connection_path(), &json_bytes(&pref)?, 0o600)?;
     #[cfg(windows)]
     crate::windows::registry::remove_owned(&manifests(dirs))?;
     for path in &owned { fs::remove_file(path)?; }
-    Ok(owned.len())
+    for path in &extra_owned { let _ = fs::remove_file(path); }
+    Ok(owned.len() + extra_owned.len())
 }
 
 pub fn prepare(layout: &Layout, dirs: &UserDirs) -> io::Result<InstalledConfig> {
@@ -328,6 +633,17 @@ impl HostConfig {
         }
     }
     pub fn chrome_origin(&self) -> &str { match self { Self::Staged(config) => &config.chrome_origin, Self::Packaged(config) => &config.chrome_origin } }
+    pub fn allows_chrome_origin(&self, config_path: &Path, origin: &str) -> bool {
+        if origin == self.chrome_origin() {
+            return true;
+        }
+        if matches!(self, Self::Packaged(_)) {
+            if let Ok(pref) = load_connection_preference(&config_path.with_file_name("browser-connection.json")) {
+                return pref.custom_chrome_origins.iter().any(|allowed| allowed == origin);
+            }
+        }
+        false
+    }
     pub fn firefox_id(&self) -> &str { match self { Self::Staged(config) => &config.firefox_id, Self::Packaged(config) => &config.firefox_id } }
     pub fn browser_enabled(&self, config_path: &Path) -> io::Result<bool> {
         match self { Self::Staged(_) => Ok(true), Self::Packaged(_) => connection_enabled(&config_path.with_file_name("browser-connection.json")) }
@@ -393,15 +709,38 @@ fn manifests(dirs: &UserDirs) -> [(PathBuf, bool); 2] {
 fn manifests(dirs: &UserDirs) -> [(PathBuf, bool); 2] {
     [(dirs.bridge_dir().join("chrome.json"), false), (dirs.bridge_dir().join("firefox.json"), true)]
 }
-fn manifest(native: &Path, firefox: bool) -> Value {
-    let mut value = json!({"name": HOST_NAME, "description": "VidGrab P02 desktop companion", "path": native, "type": "stdio"});
-    if firefox { value["allowed_extensions"] = json!([firefox_id()]); } else { value["allowed_origins"] = json!([chrome_origin()]); }
+fn manifest_with_origins(native: &Path, firefox: bool, extra_chrome_origins: &[String]) -> Value {
+    let mut value = json!({"name": HOST_NAME, "description": "VidGrab desktop companion", "path": native, "type": "stdio"});
+    if firefox {
+        value["allowed_extensions"] = json!([firefox_id()]);
+    } else {
+        let mut origins = vec![chrome_origin().to_owned()];
+        for extra in extra_chrome_origins {
+            if !origins.contains(extra) {
+                origins.push(extra.clone());
+            }
+        }
+        value["allowed_origins"] = json!(origins);
+    }
     value
 }
-fn owned_manifest(path: &Path, native: &Path, firefox: bool) -> io::Result<bool> {
+fn manifest(native: &Path, firefox: bool) -> Value {
+    manifest_with_origins(native, firefox, &[])
+}
+fn owned_manifest_with_origins(path: &Path, native: &Path, firefox: bool, extra_chrome_origins: &[String]) -> io::Result<bool> {
     let value: Value = match serde_json::from_slice(&fs::read(path)?) { Ok(value) => value, Err(_) => return Ok(false) };
-    let expected = manifest(native, firefox);
-    Ok(["name", "path", "type", if firefox { "allowed_extensions" } else { "allowed_origins" }].iter().all(|key| value[*key] == expected[*key]))
+    let expected = manifest_with_origins(native, firefox, extra_chrome_origins);
+    let base_ok = ["name", "path", "type"].iter().all(|key| value[*key] == expected[*key]);
+    if !base_ok { return Ok(false); }
+    if firefox {
+        Ok(value["allowed_extensions"] == expected["allowed_extensions"])
+    } else {
+        Ok(value["allowed_origins"] == expected["allowed_origins"]
+            || value["allowed_origins"] == json!([chrome_origin()]))
+    }
+}
+fn owned_manifest(path: &Path, native: &Path, firefox: bool) -> io::Result<bool> {
+    owned_manifest_with_origins(path, native, firefox, &[])
 }
 fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(invalid_data)?;

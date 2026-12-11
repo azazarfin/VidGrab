@@ -221,8 +221,17 @@
         storeId = stores?.find(store => store.tabIds?.includes(cookieTabId))?.id || null;
         if (!storeId) throw failure('BROWSER_CONNECTION_UNAVAILABLE', 'Return to the source tab and share its fresh browser context again');
       }
+      const capturedTabId = candidate?.browser_context?.tab_id ?? sourceTab?.id;
+      const capturedFrameId = candidate?.browser_context?.frame_id ?? 0;
+      const captured = Number.isInteger(capturedTabId)
+        ? global.vidGrabObservation?.getCapturedHeaders?.(capturedTabId, capturedFrameId, url) || null
+        : null;
+      const supportsCustomHeaders = this.session.state.capabilities?.features?.includes('auth.custom_headers') === true;
+      const customHeaders = supportsCustomHeaders && captured?.headers && Object.keys(captured.headers).length
+        ? captured.headers : null;
+      if (!referer && captured?.referer) referer = captured.referer;
       const scope = JSON.stringify([url, jobId, candidate?.id || null, storeId,
-        candidate?.browser_context?.document_token || null, referer]);
+        candidate?.browser_context?.document_token || null, referer, customHeaders ? Object.keys(customHeaders).sort() : null]);
       const existing = this.contexts.get(scope);
       if (!fresh && existing?.instance_id === instance && existing.expires_at > Date.now() / 1000 + 5) return existing;
       this.contexts.delete(scope);
@@ -234,11 +243,12 @@
       if (observedCookies.length && !cookies.length) {
         throw failure('BROWSER_CONNECTION_UNAVAILABLE', 'Open the source site in its own tab and share fresh cookies there. This embedded session uses partitioned cookies.');
       }
-      if (!cookies?.length && !candidate) return null;
+      if (!cookies?.length && !candidate && !customHeaders) return null;
       const permitted = ['domain', 'path', 'name', 'value', 'secure', 'expirationDate'];
       const payload = cookies.map(cookie => Object.fromEntries(permitted.filter(key => cookie[key] !== undefined).map(key => [key, cookie[key]])));
       const params = { instance_id: instance, url, cookies: payload, ttl_seconds: 300,
-        ...(jobId ? { job_id: jobId } : {}), ...(global.navigator?.userAgent ? { user_agent: global.navigator.userAgent } : {}), ...(referer ? { referer } : {}) };
+        ...(jobId ? { job_id: jobId } : {}), ...(global.navigator?.userAgent ? { user_agent: global.navigator.userAgent } : {}),
+        ...(referer ? { referer } : {}), ...(customHeaders ? { headers: customHeaders } : {}) };
       const result = await this.client.request('auth.create', params, { request_id: identify(), idempotency_key: identify() });
       for (const [key, value] of this.contexts) if (value.expires_at <= Date.now() / 1000 || value.instance_id !== instance) this.contexts.delete(key);
       if (this.contexts.size >= 128) this.contexts.delete(this.contexts.keys().next().value);

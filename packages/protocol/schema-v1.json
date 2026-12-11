@@ -64,6 +64,14 @@
         },
         "additionalProperties": false,
         "properties": {
+          "allowed_header_hosts": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Allowed Header Hosts",
+            "type": "array"
+          },
           "cookies": {
             "items": {
               "$ref": "#/$defs/BrowserCookie"
@@ -71,6 +79,13 @@
             "maxItems": 128,
             "title": "Cookies",
             "type": "array"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
           },
           "instance_id": {
             "pattern": "^[!-~]{1,128}$",

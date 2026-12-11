@@ -590,6 +590,12 @@ dialog.modal-overlay::backdrop { background: transparent; }
 .client-status { padding: 8px 16px; font-size: 14px; overflow-wrap: anywhere; color: var(--text-primary); }
 .client-status.error { color: var(--error); }
 .jobs-summary { color: var(--text-secondary); font-size: 12px; margin-bottom: 8px; }
+.card-status-badge.auth-captured-badge {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
 .card-actions { flex-wrap: wrap; }
 .job-action { min-height: 36px; padding: 6px 10px; border: 1px solid var(--border-hover); border-radius: 6px; background: var(--bg-elevated); color: var(--text-primary); cursor: pointer; font: inherit; }
 .job-action:disabled { opacity: 0.6; cursor: default; }

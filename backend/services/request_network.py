@@ -21,12 +21,36 @@ def constrain_network_options(options):
 
 
 class BudgetedRequests:
-    def __init__(self, coordinator, cancelled, *, clock=time.time, credential_url=None):
+    def __init__(self, coordinator, cancelled, *, clock=time.time, credential_url=None, allowed_header_hosts=None, custom_header_names=None):
         self.coordinator, self.cancelled, self.clock = coordinator, cancelled, clock
         self.failure = None
         self.responses = {}
         self.lock = threading.RLock()
         self.credential_origin = self._origin(credential_url) if credential_url is not None else None
+        self.allowed_header_hosts = tuple((h or "").strip().lower() for h in (allowed_header_hosts or ()) if h)
+        self.custom_header_names = tuple(custom_header_names or ())
+
+    def _host_allowed_for_headers(self, url):
+        target_origin = self._origin(url)
+        if self.credential_origin is None or target_origin == self.credential_origin:
+            return True
+        if not self.allowed_header_hosts or target_origin is None:
+            return False
+        scheme, hostname, _ = target_origin
+        if not hostname:
+            return False
+        # Never downgrade HTTPS credentials to plain HTTP on a different host.
+        if self.credential_origin[0] == "https" and scheme != "https":
+            return False
+        host = hostname.lower()
+        for pattern in self.allowed_header_hosts:
+            if pattern.startswith("*."):
+                suffix = pattern[1:]
+                if host == pattern[2:] or host.endswith(suffix):
+                    return True
+            elif host == pattern:
+                return True
+        return False
 
     @staticmethod
     def _origin(url):
@@ -49,7 +73,11 @@ class BudgetedRequests:
             # request, including redirects. Cookie domains alone do not fence
             # ports, scheme downgrades or overly broad parent domains.
             request.remove_header("Cookie")
-            request.remove_header("Referer")
+            if not self._host_allowed_for_headers(request.full_url):
+                request.remove_header("Referer")
+                request.remove_header("Authorization")
+                for header_name in self.custom_header_names:
+                    request.remove_header(header_name)
         lease = None
         try:
             lease = self.coordinator.acquire(request.full_url, self.clock())
@@ -174,8 +202,12 @@ def close_generic_header_responses(ydl):
     generic._real_extract = extract_generic
 
 
-def install_request_budget(ydl, runtime, context, cancelled, *, clock=time.time, credential_url=None):
-    gate = BudgetedRequests(RequestCoordinator(runtime, context), cancelled, clock=clock, credential_url=credential_url)
+def install_request_budget(ydl, runtime, context, cancelled, *, clock=time.time, credential_url=None, allowed_header_hosts=None, custom_header_names=None):
+    gate = BudgetedRequests(
+        RequestCoordinator(runtime, context), cancelled, clock=clock,
+        credential_url=credential_url, allowed_header_hosts=allowed_header_hosts,
+        custom_header_names=custom_header_names,
+    )
     director = ydl._request_director
     urllib_handler = director.handlers.get("Urllib")
     if urllib_handler is None:

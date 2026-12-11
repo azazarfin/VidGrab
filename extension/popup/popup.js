@@ -919,6 +919,13 @@ document.addEventListener("DOMContentLoaded", () => {
         details.title = video.url;
         const kinds = { audio: "Audio", video: "Video", hls: "HLS", dash: "DASH", page: "Page", browser_stream: "Browser stream" };
         card.querySelector(".card-status-badge").textContent = kinds[video.kind] || "Detected";
+        if (video.has_auth_headers) {
+          const authBadge = document.createElement("span");
+          authBadge.className = "card-status-badge auth-captured-badge";
+          authBadge.textContent = "Bearer / Auth";
+          authBadge.title = "Volatile request auth headers captured in memory for this stream";
+          card.querySelector(".card-status-badge").insertAdjacentElement("afterend", authBadge);
+        }
         if (video.frame_url) {
           const frameHost = new URL(video.frame_url).hostname;
           details.textContent = (video.browser_local ? "Page probe · " : "") + frameHost;

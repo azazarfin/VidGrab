@@ -454,9 +454,28 @@ class ControlMediaTests(OfflineTestCase, unittest.IsolatedAsyncioTestCase):
     async def test_headers_are_bounded_and_reject_row_injection_and_embedded_credentials(self):
         for extra in ({"user_agent": "Agent\r\nCookie: injected"},
                       {"referer": "https://user:secret@fixture.invalid/"},
-                      {"headers": {"Authorization": "secret"}}):
+                      {"headers": {"Host": "spoofed.invalid"}},
+                      {"headers": {"Cookie": "smuggled=1"}},
+                      {"headers": {"Authorization": "Bearer ok\r\nX-Evil: 1"}},
+                      {"allowed_header_hosts": ["https://bad-host.invalid/path"]}):
             self.error(await self.send("auth.create", {"instance_id": self.application.state.owner.id,
                 "url": URL, "cookies": COOKIES, **extra}, key=f"headers-{self.number}"), 422, "BAD_REQUEST")
+
+    async def test_bearer_and_custom_headers_are_volatile_and_scoped(self):
+        params = {
+            "instance_id": self.application.state.owner.id,
+            "url": URL,
+            "headers": {"Authorization": "Bearer secret-jwt-token", "Origin": "https://player.fixture.invalid"},
+            "allowed_header_hosts": ["cdn.fixture.invalid", "*.edge.fixture.invalid"],
+            "ttl_seconds": 120,
+        }
+        context = self.ok(await self.send("auth.create", params, key="bearer-only"))
+        resolved = self.application.state.control.credentials.resolve(context["reference"], URL)
+        self.assertEqual(resolved["headers"]["Authorization"], "Bearer secret-jwt-token")
+        self.assertEqual(resolved["allowed_header_hosts"], ["cdn.fixture.invalid", "*.edge.fixture.invalid"])
+        with closing(sqlite3.connect(self.application.state.runtime.db_path)) as db:
+            persisted = "\n".join(db.iterdump())
+        self.assertNotIn("secret-jwt-token", persisted)
 
     async def test_probe_credential_scope_is_exact_and_cache_does_not_cross_contexts(self):
         _, context = await self.authentication(user_agent="Fixture Agent", referer="https://fixture.invalid/page")

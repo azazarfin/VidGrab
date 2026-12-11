@@ -10,6 +10,16 @@ import {
   resumeModeLabel,
   utcIsoToLocalInput,
 } from './format';
+import {
+  IconClock,
+  IconExternalLink,
+  IconFilm,
+  IconFolder,
+  IconPause,
+  IconPlay,
+  IconRotateCw,
+  IconX,
+} from './Icons';
 
 type QueueFilter = 'unfinished' | 'active' | 'paused' | 'scheduled' | 'all';
 
@@ -28,6 +38,14 @@ interface Props {
 }
 
 const ACTIVE_STATUSES = new Set(['queued', 'probing', 'downloading', 'postprocessing', 'pausing', 'retry_wait', 'waiting_children', 'waiting_for_children']);
+
+function statusTone(status: string): string {
+  if (status === 'complete') return 'tone-success';
+  if (status === 'downloading' || status === 'probing' || status === 'postprocessing') return 'tone-accent';
+  if (status === 'paused' || status === 'pausing' || status === 'waiting_for_auth' || status === 'scheduled' || status === 'retry_wait') return 'tone-warning';
+  if (status === 'failed' || status === 'cancelled') return 'tone-error';
+  return 'tone-muted';
+}
 
 export function QueueView({
   jobs,
@@ -57,13 +75,13 @@ export function QueueView({
   const shownCount = filter === 'all' ? jobs : visibleJobs;
 
   return (
-    <section className="queue card" aria-labelledby="downloads-title">
-      <div className="card-header">
-        <div>
+    <section className="panel queue" aria-labelledby="downloads-title">
+      <div className="panel-header">
+        <div className="panel-title-group">
           <h2 id="downloads-title">Queue</h2>
           {counts && (
-            <p className="helper" role="status">
-              {jobs.length} shown · {counts.total} total · {counts.unfinished} unfinished · {counts.paused} paused · {counts.scheduled} scheduled
+            <p className="helper tabular" role="status">
+              {counts.unfinished} active · {counts.paused} paused · {counts.scheduled} scheduled · {counts.total} total
             </p>
           )}
         </div>
@@ -101,23 +119,37 @@ export function QueueView({
             const canSchedule = ['queued', 'scheduled', 'paused', 'retry_wait'].includes(job.status);
             const speedText = job.status === 'downloading' ? formatSpeed(job.speed) : '';
             const etaText = job.status === 'downloading' ? formatEta(job.eta) : '';
+            const pctText = `${Math.round(job.progress)}%`;
 
             return (
               <li className="job" key={job.id} data-status={job.status}>
-                <div className="job-main">
-                  <span className="job-title">{job.title || 'Download'}</span>
-                  <div className="job-meta">
-                    <span className="job-status">{JOB_STATUS_LABELS[job.status] || job.status}</span>
-                    {job.priority !== 0 && (
-                      <span className="meta-chip">Priority {job.priority > 0 ? `+${job.priority}` : job.priority}</span>
-                    )}
-                    {job.job_kind === 'playlist' && <span className="meta-chip">Playlist</span>}
-                    {job.file_size !== null && <span className="meta-chip">{formatBytes(job.file_size)}</span>}
-                    {speedText && <span className="meta-chip">{speedText}</span>}
-                    {etaText && <span className="meta-chip">ETA {etaText}</span>}
-                    {job.scheduled_at && (
-                      <span className="meta-chip">Scheduled: {formatTimestamp(job.scheduled_at)}</span>
-                    )}
+                <div className="job-row-top">
+                  <div className={`job-icon ${statusTone(job.status)}`} aria-hidden="true">
+                    <IconFilm size={16} />
+                  </div>
+                  <div className="job-heading">
+                    <div className="job-title-line">
+                      <span className="job-title">{job.title || 'Download'}</span>
+                      <span className={`job-status ${statusTone(job.status)}`}>
+                        {JOB_STATUS_LABELS[job.status] || job.status}
+                      </span>
+                    </div>
+                    <div className="job-meta tabular">
+                      {!isTerminal && <span className="meta-metric">{pctText}</span>}
+                      {speedText && <span className="meta-metric accent-text">{speedText}</span>}
+                      {job.file_size !== null && <span className="meta-chip">{formatBytes(job.file_size)}</span>}
+                      {etaText && <span className="meta-chip">ETA {etaText}</span>}
+                      {job.priority !== 0 && (
+                        <span className="meta-chip">Priority {job.priority > 0 ? `+${job.priority}` : job.priority}</span>
+                      )}
+                      {job.job_kind === 'playlist' && <span className="meta-chip">Playlist</span>}
+                      {job.scheduled_at && (
+                        <span className="meta-chip">Scheduled {formatTimestamp(job.scheduled_at)}</span>
+                      )}
+                      {!isTerminal && job.status !== 'waiting_for_auth' && (
+                        <span className="meta-chip muted-soft">{resumeModeLabel(job)}</span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -129,10 +161,6 @@ export function QueueView({
                   />
                 )}
 
-                {!isTerminal && job.status !== 'waiting_for_auth' && (
-                  <p className="helper">{resumeModeLabel(job)}</p>
-                )}
-
                 {job.file_path && <span className="file-name">{job.file_path}</span>}
                 {job.error_code && (
                   <span className="error">
@@ -141,12 +169,12 @@ export function QueueView({
                 )}
                 {job.status === 'waiting_for_auth' && (
                   <p className="helper">
-                    Return to the source page and use the VidGrab browser popup to share fresh cookies or context for this media.
+                    Return to the source page to share fresh cookies or Bearer context from the VidGrab popup, or attach Headers &amp; Bearer above.
                   </p>
                 )}
                 {job.error_code === 'FORMAT_UNAVAILABLE' && (
                   <p className="helper">
-                    Review this media's current formats in the VidGrab browser popup before starting it again.
+                    Review this media's current formats before starting it again.
                   </p>
                 )}
                 {(job.status === 'waiting_for_auth' || job.error_code === 'FORMAT_UNAVAILABLE') && (
@@ -156,16 +184,17 @@ export function QueueView({
                 <div className="job-actions">
                   {canPause && (
                     <button
-                      className="secondary compact"
+                      className="ghost compact"
                       type="button"
                       disabled={busy || !connected || hasPendingRequest}
                       onClick={() => onAction(job, 'pause')}
                     >
-                      Pause
+                      <IconPause size={14} />
+                      <span>Pause</span>
                     </button>
                   )}
                   {!isTerminal && job.resume_mode === 'not_pausable' && (
-                    <button className="secondary compact" type="button" disabled title={resumeModeLabel(job)}>
+                    <button className="ghost compact" type="button" disabled title={resumeModeLabel(job)}>
                       Pause unavailable
                     </button>
                   )}
@@ -176,7 +205,8 @@ export function QueueView({
                       disabled={busy || !connected || hasPendingRequest}
                       onClick={() => onAction(job, 'resume')}
                     >
-                      Resume
+                      <IconPlay size={14} />
+                      <span>Resume</span>
                     </button>
                   )}
                   {canRetry && (
@@ -186,17 +216,26 @@ export function QueueView({
                       disabled={busy || !connected || hasPendingRequest}
                       onClick={() => onAction(job, 'retry')}
                     >
-                      Retry
+                      <IconRotateCw size={14} />
+                      <span>Retry</span>
                     </button>
                   )}
-                  {canCancel && (
+                  {canSchedule && (
                     <button
-                      className="secondary compact critical"
+                      className="ghost compact"
                       type="button"
                       disabled={busy || !connected || hasPendingRequest}
-                      onClick={() => onAction(job, 'cancel')}
+                      onClick={() => {
+                        if (editingScheduleId === job.id) {
+                          setEditingScheduleId(null);
+                        } else {
+                          setEditingScheduleId(job.id);
+                          setScheduleDraft(utcIsoToLocalInput(job.scheduled_at));
+                        }
+                      }}
                     >
-                      Cancel
+                      <IconClock size={14} />
+                      <span>{job.scheduled_at ? 'Reschedule' : 'Schedule'}</span>
                     </button>
                   )}
                   {!isTerminal && (
@@ -219,30 +258,26 @@ export function QueueView({
                       </select>
                     </label>
                   )}
-                  {canSchedule && (
+                  {canCancel && (
                     <button
-                      className="secondary compact"
+                      className="ghost compact critical"
                       type="button"
                       disabled={busy || !connected || hasPendingRequest}
-                      onClick={() => {
-                        if (editingScheduleId === job.id) {
-                          setEditingScheduleId(null);
-                        } else {
-                          setEditingScheduleId(job.id);
-                          setScheduleDraft(utcIsoToLocalInput(job.scheduled_at));
-                        }
-                      }}
+                      onClick={() => onAction(job, 'cancel')}
                     >
-                      {job.scheduled_at ? 'Reschedule' : 'Schedule'}
+                      <IconX size={14} />
+                      <span>Cancel</span>
                     </button>
                   )}
                   {job.status === 'complete' && job.file_path && (
                     <>
                       <button className="secondary compact" type="button" onClick={() => onOpen(job.id)} disabled={busy}>
-                        Open
+                        <IconExternalLink size={14} />
+                        <span>Open</span>
                       </button>
-                      <button className="secondary compact" type="button" onClick={() => onReveal(job.id)} disabled={busy}>
-                        Show in folder
+                      <button className="ghost compact" type="button" onClick={() => onReveal(job.id)} disabled={busy}>
+                        <IconFolder size={14} />
+                        <span>Show in folder</span>
                       </button>
                     </>
                   )}
@@ -269,7 +304,7 @@ export function QueueView({
                     </button>
                     {job.scheduled_at && (
                       <button
-                        className="secondary compact"
+                        className="ghost compact"
                         type="button"
                         disabled={busy || !connected || hasPendingRequest}
                         onClick={async () => {
@@ -287,18 +322,23 @@ export function QueueView({
           })}
         </ul>
       ) : (
-        <p className="empty">No downloads in this view</p>
+        <div className="empty-state">
+          <p className="empty">No downloads in this view</p>
+          <p className="helper">Paste a video URL, HLS stream, or DevTools cURL command above to start downloading.</p>
+        </div>
       )}
 
       {(filter === 'all' ? hasMoreAll : hasMoreActive) && (
-        <button
-          className="secondary"
-          type="button"
-          disabled={busy || !connected}
-          onClick={() => void onLoadMore(filter === 'all' ? 'all' : 'active')}
-        >
-          Load more downloads
-        </button>
+        <div className="load-more-row">
+          <button
+            className="secondary compact"
+            type="button"
+            disabled={busy || !connected}
+            onClick={() => void onLoadMore(filter === 'all' ? 'all' : 'active')}
+          >
+            Load more downloads
+          </button>
+        </div>
       )}
     </section>
   );

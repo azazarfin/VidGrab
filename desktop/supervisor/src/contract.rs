@@ -77,6 +77,35 @@ fn matches(spec: &Value, value: &Value, root: &Value, depth: usize) -> bool {
     true
 }
 
+const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+    "upgrade", "te", "trailer", "cookie", "range", "proxy-authorization", "proxy-connection",
+];
+
+fn valid_custom_headers(headers: &serde_json::Map<String, Value>) -> bool {
+    if headers.len() > 16 { return false; }
+    let mut seen = std::collections::HashSet::new();
+    for (name, raw) in headers {
+        if name.is_empty() || name.len() > 64 { return false; }
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+            return false;
+        }
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str())
+            || lower.starts_with("sec-fetch-")
+            || lower.starts_with("sec-ch-")
+            || !seen.insert(lower)
+        {
+            return false;
+        }
+        let Some(val) = raw.as_str() else { return false; };
+        if val.len() > 8192 || val.bytes().any(|b| b < 32 || b == 127) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn validate_request(value: &Value) -> Result<(), &'static str> {
     if value.get("protocol_version").and_then(Value::as_u64).is_some_and(|version| version != VERSION) {
         return Err("APP_INCOMPATIBLE");
@@ -91,6 +120,13 @@ pub fn validate_request(value: &Value) -> Result<(), &'static str> {
     if *mutation && value.get("idempotency_key").and_then(Value::as_str).is_none() { return Err("BAD_REQUEST"); }
     let parameters = &contract["operations"][operation]["params"];
     if !matches(parameters, &value["params"], parameters, 0) { return Err("BAD_REQUEST"); }
+    if operation == "auth.create" {
+        if let Some(headers) = value["params"].get("headers").and_then(Value::as_object) {
+            if !valid_custom_headers(headers) {
+                return Err("BAD_REQUEST");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -130,7 +166,9 @@ mod tests {
         let cases = [
             ("probes.create", json!({"url":"https://fixture.invalid/media","format_limit":100}), false),
             ("auth.create", json!({"instance_id":"engine","url":"https://fixture.invalid/media",
-                "cookies":[{"domain":".fixture.invalid","name":"session","value":"private"}],"ttl_seconds":900}), true),
+                "cookies":[{"domain":".fixture.invalid","name":"session","value":"private"}],
+                "headers":{"Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.test","Origin":"https://fixture.invalid"},
+                "allowed_header_hosts":["cdn.fixture.invalid","*.cdn.fixture.invalid"],"ttl_seconds":900}), true),
             ("downloads.action", json!({"job_id":"job","expected_revision":2,"action":"retry","auth_ref":"reference"}), true),
             ("downloads.authenticate", json!({"job_id":"job","expected_revision":2,"auth_ref":"reference"}), true),
             ("downloads.enqueue", json!({"url":"https://fixture.invalid/media","auth_ref":"reference",
@@ -156,7 +194,11 @@ mod tests {
             ("auth.create", json!({"instance_id":"engine","url":"https://fixture.invalid/media",
                 "cookies":vec![json!({"domain":".fixture.invalid","name":"session","value":"private"});129]})),
             ("auth.create", json!({"instance_id":"engine","url":"https://fixture.invalid/media",
-                "cookies":[{"domain":".fixture.invalid","name":"session","value":"private"}],"headers":{"Authorization":"private"}})),
+                "cookies":[{"domain":".fixture.invalid","name":"session","value":"private"}],"headers":{"Host":"evil.invalid"}})),
+            ("auth.create", json!({"instance_id":"engine","url":"https://fixture.invalid/media",
+                "headers":{"Authorization":"Bearer ok\r\nX-Injected: bad"}})),
+            ("auth.create", json!({"instance_id":"engine","url":"https://fixture.invalid/media",
+                "headers":{"Cookie":"session=smuggled"}})),
             ("downloads.action", json!({"job_id":"job","expected_revision":2,"action":"execute"})),
             ("downloads.authenticate", json!({"job_id":"job","expected_revision":"2","auth_ref":"reference"})),
             ("downloads.enqueue", json!({"url":"https://fixture.invalid/media","options":{"extra_args":{"exec":"command"}}})),

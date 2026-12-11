@@ -158,7 +158,11 @@ class QueueManager:
                     auth = await cursor.fetchone()
             cookie_required = auth and json.loads(auth[2] or "{}").get("browser_context_requires_cookies", True) is not False
             headers = self.task_headers.get(task_id, {})
-            context_ready = bool(self.task_cookies.get(task_id)) if cookie_required else bool(headers.get("referer") or headers.get("user_agent"))
+            context_ready = (
+                bool(self.task_cookies.get(task_id))
+                if cookie_required
+                else bool(headers.get("referer") or headers.get("user_agent") or headers.get("custom_headers"))
+            )
             if auth and auth[0] and auth[1] == "queued" and not context_ready:
                 code = "AUTH_REQUIRED" if cookie_required else "BROWSER_CONTEXT_REQUIRED"
                 await self.attempts.finish(task_id, "waiting_for_auth", self._now(),
@@ -380,6 +384,10 @@ class QueueManager:
         if auth is not None:
             cookies = auth["cookies"]
             self.task_headers[task_id] = {name: auth[name] for name in ("user_agent", "referer") if auth.get(name)}
+            if auth.get("headers"):
+                self.task_headers[task_id]["custom_headers"] = dict(auth["headers"])
+            if auth.get("allowed_header_hosts"):
+                self.task_headers[task_id]["allowed_header_hosts"] = list(auth["allowed_header_hosts"])
             self.task_headers[task_id]["credential_url"] = auth["scope_url"]
         if cookies:
             self.task_cookies[task_id] = cookies
@@ -485,6 +493,10 @@ class QueueManager:
                     context = credential_loader(row["url"], row["id"])
                     cookies = context["cookies"]
                     headers = {name: context[name] for name in ("user_agent", "referer") if context.get(name)}
+                    if context.get("headers"):
+                        headers["custom_headers"] = dict(context["headers"])
+                    if context.get("allowed_header_hosts"):
+                        headers["allowed_header_hosts"] = list(context["allowed_header_hosts"])
                     headers["credential_url"] = context["scope_url"]
                 options = json.loads(row["download_options"] or "{}")
                 if row["status"] == "waiting_for_auth" or row["auth_required"]:
@@ -493,7 +505,7 @@ class QueueManager:
                     try:
                         if cookie_required:
                             validate_fresh_cookies(row["url"], cookies, self.clock())
-                        elif not headers or not (headers.get("referer") or headers.get("user_agent")):
+                        elif not headers or not (headers.get("referer") or headers.get("user_agent") or headers.get("custom_headers")):
                             raise ValueError("Share a fresh browser context")
                     except ValueError as error:
                         if control_action is not None:
@@ -723,6 +735,10 @@ class QueueManager:
                     context = credential_loader(row["url"], row["id"])
                     new_cookies = context["cookies"]
                     new_headers = {name: context[name] for name in ("user_agent", "referer") if context.get(name)}
+                    if context.get("headers"):
+                        new_headers["custom_headers"] = dict(context["headers"])
+                    if context.get("allowed_header_hosts"):
+                        new_headers["allowed_header_hosts"] = list(context["allowed_header_hosts"])
                     new_headers["credential_url"] = context["scope_url"]
                     options["browser_context_requires_cookies"] = bool(new_cookies)
                 waiting_auth = False
@@ -737,7 +753,7 @@ class QueueManager:
                     context_ready = (
                         bool(self.task_cookies.get(task_id))
                         if cookie_required
-                        else bool(headers.get("referer") or headers.get("user_agent"))
+                        else bool(headers.get("referer") or headers.get("user_agent") or headers.get("custom_headers"))
                     )
                     if not context_ready:
                         waiting_auth = True
@@ -1084,6 +1100,8 @@ class QueueManager:
                 extra_args=options.get("extra_args") if self.allow_legacy_options else None,
                 user_agent=headers.get("user_agent", options.get("user_agent")), referer=headers.get("referer"),
                 credential_url=headers.get("credential_url"),
+                **({"custom_headers": headers["custom_headers"]} if headers.get("custom_headers") else {}),
+                **({"allowed_header_hosts": headers["allowed_header_hosts"]} if headers.get("allowed_header_hosts") else {}),
                 **({"format_intent": options["format_intent"]} if options.get("format_intent") else {}),
                 fixture_only=options.get("fixture_only", False),
                 transliterate_bangla_filenames=transliterate,

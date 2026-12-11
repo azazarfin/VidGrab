@@ -35,7 +35,7 @@ function environment(browser, storage = {}, engine = {}, sessionStorage = {}) {
         if (outer.op !== 'v1.request') data = { state: 'ready' };
         else if (request.operation === 'capabilities.get') data = { protocol_min: 1, protocol_max: 1,
           max_message_bytes: 65536, max_payload_bytes: 64512, instance_id: 'engine', fixture_only: false,
-          paired_loopback: false, features: ['events.snapshots', 'settings.revisions', 'auth.scoped', 'auth.headers', 'probes.fresh', 'downloads.source']
+          paired_loopback: false, features: ['events.snapshots', 'settings.revisions', 'auth.scoped', 'auth.headers', 'auth.custom_headers', 'probes.fresh', 'downloads.source']
             .filter(feature => !engine.excludedFeatures?.includes(feature)), component_versions: { ffmpeg: '8', 'yt_dlp': '2026.6.9' } };
         else if (request.operation === 'events.read') data = { instance_id: 'engine', cursor: 0, resnapshot: true,
           has_more: false, events: [], snapshot: { instance_id: 'engine', cursor: 0,
@@ -99,7 +99,7 @@ function environment(browser, storage = {}, engine = {}, sessionStorage = {}) {
           chrome.runtime.lastError = { message: 'The frame was removed' }; callback(); chrome.runtime.lastError = null;
         } else callback(frame);
       } },
-    webRequest: { onHeadersReceived: event('headers-received') },
+    webRequest: { onHeadersReceived: event('headers-received'), onBeforeSendHeaders: event('before-send-headers') },
     webNavigation: { onCommitted: event('frame-committed'), onHistoryStateUpdated: event('frame-history'),
       getFrame({ frameId }, callback) { callback(engine.frames?.[frameId] || { url: frameId === 0 ? engine.tabUrl || url : 'https://frame.fixture.invalid/player',
         documentId: 'document-' + frameId }); } },
@@ -725,5 +725,37 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(resumed.accepted_status, 'queued');
     const actions = e.calls.filter(item => item.params?.operation === 'downloads.action').map(item => item.params.params.action);
     assert.deepEqual(actions, ['pause', 'resume']);
+  });
+
+  test(browser + ': volatile Bearer and Origin request headers stay out of storage and forward through auth.create', async () => {
+    const hlsUrl = 'https://cdn.fixture.invalid/protected/master.m3u8';
+    const e = environment(browser, { requestObservationEnabled: true }, { tabUrl: pageUrl, permissions: ['webRequest', 'webNavigation'] });
+    await e.context.vidGrabObservation.configure();
+    assert.equal(e.listeners['before-send-headers'].length, 1);
+    e.listeners['before-send-headers'][0]({
+      tabId: 0, frameId: 7, url: hlsUrl,
+      requestHeaders: [
+        { name: 'Authorization', value: 'Bearer volatile-jwt-secret' },
+        { name: 'Origin', value: 'https://frame.fixture.invalid' },
+        { name: 'Cookie', value: 'must-not-capture-via-headers' },
+      ],
+    });
+    await e.listeners['headers-received'][0]({
+      tabId: 0, frameId: 7, documentId: 'document-7', statusCode: 200,
+      type: 'xmlhttprequest', url: hlsUrl,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+    });
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].has_auth_headers, true);
+    assert.ok(!JSON.stringify(e.storage).includes('volatile-jwt-secret'), 'Bearer token must NEVER enter chrome.storage.local');
+    assert.ok(!JSON.stringify(e.storage).includes('must-not-capture-via-headers'));
+
+    const candidateId = e.storage.detected_videos_0[0].id;
+    await e.context.vidGrabAPI.prepareAuth(hlsUrl, null, false, candidateId);
+    const authCall = e.calls.find(item => item.params?.operation === 'auth.create')?.params?.params;
+    assert.ok(authCall, 'auth.create must be called for Bearer-protected stream');
+    assert.equal(authCall.headers.Authorization, 'Bearer volatile-jwt-secret');
+    assert.equal(authCall.headers.Origin, 'https://frame.fixture.invalid');
+    assert.equal(authCall.headers.Cookie, undefined);
   });
 }

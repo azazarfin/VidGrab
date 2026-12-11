@@ -154,7 +154,8 @@
       }
       if (current.dismissed?.includes(details.url)) return;
       const mime = details.responseHeaders?.find(item => item.name.toLowerCase() === 'content-type')?.value;
-      const item = media.candidate({ media_url: details.url, observed_content_type: mime, source: 'request', title: tab.title || 'Observed media' }, selectedScope);
+      const item = media.candidate({ media_url: details.url, observed_content_type: mime, source: 'request',
+        has_auth_headers: details.has_auth_headers === true, title: tab.title || 'Observed media' }, selectedScope);
       if (!item) return;
       item.id = combined(current).find(value => value.media_url === item.media_url)?.id || crypto.randomUUID();
       current.requests = (current.requests || []).filter(value => value.media_url !== item.media_url);

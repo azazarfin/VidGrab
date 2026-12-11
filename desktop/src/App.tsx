@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   applyUpdate,
@@ -10,12 +11,14 @@ import {
   getDiagnosticsReport,
   getUpdateStatus,
   installAppImageNative,
+  installOptionalTool,
   openDownload,
   openSoftwareManagerNative,
   pickAndImportLegacyConfig,
   pickDownloadFolder,
   quitCompanionNative,
   removeApplicationNative,
+  removeOptionalTool,
   restartEngine,
   revealDownload,
   rollbackUpdate,
@@ -23,11 +26,13 @@ import {
   setDesktopPreferences,
 } from './protocol';
 import type {
+  BrowserConnection,
   DesktopPreferences,
   DesktopPreferencesPatch,
   FullDiagnosticsReport,
   LegacyConfigImport,
   Snapshot,
+  ToolProgressEvent,
   UpdateStatus,
 } from './protocol';
 import type {
@@ -45,6 +50,14 @@ import { HistoryView } from './components/HistoryView';
 import { SettingsView } from './components/SettingsView';
 import { BrowserView } from './components/BrowserView';
 import { DiagnosticsView } from './components/DiagnosticsView';
+import {
+  IconActivity,
+  IconCpu,
+  IconDownload,
+  IconGlobe,
+  IconHistory,
+  IconSettings,
+} from './components/Icons';
 
 type DesktopTab = 'queue' | 'history' | 'settings' | 'browser' | 'diagnostics';
 
@@ -66,6 +79,8 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [legacyImport, setLegacyImport] = useState<LegacyConfigImport | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
+  const [toolBusy, setToolBusy] = useState<string | null>(null);
+  const [toolProgress, setToolProgress] = useState<ToolProgressEvent | null>(null);
   const [busy, setBusy] = useState(false);
   const [connectionError, setConnectionError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -73,6 +88,7 @@ export function App() {
   const [removalError, setRemovalError] = useState('');
   const removalDialog = useRef<HTMLDialogElement>(null);
   const confirmQuitDialog = useRef<HTMLDialogElement>(null);
+  const hasActiveRef = useRef(false);
 
   function explain(reason: unknown): string {
     const code = (reason as { code?: string })?.code;
@@ -132,7 +148,8 @@ export function App() {
             ? explain(native.reason)
             : '',
         );
-        timeout = setTimeout(refresh, 2000);
+        // Snappy 750ms refresh while active transfers run; calm 2000ms idle cadence.
+        timeout = setTimeout(refresh, hasActiveRef.current ? 750 : 2000);
       }
     }
     void refresh();
@@ -152,27 +169,35 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenQuit: (() => void) | undefined;
+    let unlistenTools: (() => void) | undefined;
     let mounted = true;
     void (async () => {
       try {
-        const stop = await listen('vidgrab://confirm-quit', () => {
+        const stopQuit = await listen('vidgrab://confirm-quit', () => {
           if (mounted) confirmQuitDialog.current?.showModal();
         });
-        if (mounted) unlisten = stop;
-        else stop();
+        if (mounted) unlistenQuit = stopQuit;
+        else stopQuit();
+        const stopTools = await listen<ToolProgressEvent>('vidgrab://tool-install-progress', event => {
+          if (mounted && event.payload) setToolProgress(event.payload);
+        });
+        if (mounted) unlistenTools = stopTools;
+        else stopTools();
       } catch {
         // Ignore in standalone browser renderer tests where Tauri event plugin isn't mocked.
       }
     })();
     return () => {
       mounted = false;
-      if (unlisten) unlisten();
+      if (unlistenQuit) unlistenQuit();
+      if (unlistenTools) unlistenTools();
     };
   }, []);
 
   const snapshotCursor = control.snapshot?.cursor ?? null;
   const unfinishedCount = control.snapshot?.counts?.unfinished ?? 0;
+  hasActiveRef.current = unfinishedCount > 0;
 
   useEffect(() => {
     if (!control.connected || !control.snapshot) {
@@ -468,6 +493,50 @@ export function App() {
     }
   }
 
+  async function handleInstallTool(tool: 'yt-dlp' | 'ffmpeg' | 'all') {
+    setToolBusy(tool);
+    setToolProgress({
+      tool,
+      stage: 'resolving',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      message: tool === 'all' ? 'Preparing optional tool downloads…' : `Preparing ${tool} download…`,
+    });
+    setActionError('');
+    setAnnouncement('');
+    try {
+      const updated = await installOptionalTool(tool);
+      setDiagnostics(prev => (prev ? { ...prev, optional_tools: updated } : prev));
+      await refreshDiagnostics();
+      setAnnouncement(
+        tool === 'all'
+          ? 'Verified yt-dlp and FFmpeg installed and ready.'
+          : `Verified ${tool} installed and ready.`,
+      );
+    } catch (reason) {
+      setActionError(explain(reason));
+    } finally {
+      setToolBusy(null);
+      setToolProgress(null);
+    }
+  }
+
+  async function handleRemoveTool(tool: 'yt-dlp' | 'ffmpeg') {
+    setToolBusy(tool);
+    setActionError('');
+    setAnnouncement('');
+    try {
+      const updated = await removeOptionalTool(tool);
+      setDiagnostics(prev => (prev ? { ...prev, optional_tools: updated } : prev));
+      await refreshDiagnostics();
+      setAnnouncement(`Removed VidGrab's managed ${tool} copy.`);
+    } catch (reason) {
+      setActionError(explain(reason));
+    } finally {
+      setToolBusy(null);
+    }
+  }
+
   async function handleReveal(jobId: string) {
     setActionError('');
     try {
@@ -509,6 +578,10 @@ export function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleBrowserConnectionUpdated(connection: BrowserConnection) {
+    setSnapshot(current => ({ ...current, browser_connection: connection, browser_connection_error: undefined }));
   }
 
   async function installAppImage() {
@@ -572,6 +645,9 @@ export function App() {
   const hasPendingRequest = Boolean(companionSession.pending);
   const showOnboarding = Boolean(desktopPrefs && !desktopPrefs.onboarding_completed);
   const historyRefreshKey = `${control.snapshot?.cursor ?? 0}:${counts?.history ?? 0}:${counts?.total ?? 0}`;
+  const isRustEngine = snapshot.engine_mode === 'rust-embedded'
+    || control.capabilities?.features?.includes('engine.rust');
+  const supportsCustomHeaders = control.capabilities?.features?.includes('auth.custom_headers') !== false;
 
   async function loadMoreQueue(scope: 'active' | 'all') {
     setBusy(true);
@@ -602,34 +678,30 @@ export function App() {
     }
   }
 
-  const navItems: Array<{ id: DesktopTab; label: string; count?: number }> = [
-    { id: 'queue', label: 'Queue', count: counts?.unfinished },
-    { id: 'history', label: 'History', count: counts?.history },
-    { id: 'settings', label: 'Settings' },
-    { id: 'browser', label: 'Browser' },
-    { id: 'diagnostics', label: 'Diagnostics' },
+  const navItems: Array<{ id: DesktopTab; label: string; icon: ReactNode; count?: number }> = [
+    { id: 'queue', label: 'Queue', icon: <IconDownload size={16} />, count: counts?.unfinished },
+    { id: 'history', label: 'History', icon: <IconHistory size={16} />, count: counts?.history },
+    { id: 'browser', label: 'Browser', icon: <IconGlobe size={16} /> },
+    { id: 'settings', label: 'Settings', icon: <IconSettings size={16} /> },
+    { id: 'diagnostics', label: 'Diagnostics', icon: <IconActivity size={16} /> },
   ];
 
   return (
     <div className="app-frame">
-      <header className="toolbar">
-        <div className="brand">
-          <img src="/vidgrab.png" alt="" width="32" height="32" />
-          <span>VidGrab</span>
-        </div>
-        <div className="toolbar-status">
-          <span className="connection" data-state={snapshot.state} role="status">
-            {connected ? 'Connected' : CONNECTION_LABELS[snapshot.state] === 'Connected' ? 'Connecting' : CONNECTION_LABELS[snapshot.state]}
-          </span>
-          {snapshot.state === 'failed' && (
-            <button className="secondary compact" type="button" onClick={() => void handleRestartEngine()} disabled={busy}>
-              Restart engine
-            </button>
-          )}
-        </div>
-      </header>
+      <aside className="rail">
+        <div className="rail-sticky">
+        <header className="toolbar">
+          <div className="brand">
+            <img src="/vidgrab.png" alt="" width="28" height="28" />
+            <span>VidGrab</span>
+          </div>
+          <div className="toolbar-status">
+            <span className="connection" data-state={snapshot.state} role="status">
+              {connected ? 'Connected' : CONNECTION_LABELS[snapshot.state] === 'Connected' ? 'Connecting' : CONNECTION_LABELS[snapshot.state]}
+            </span>
+          </div>
+        </header>
 
-      <div className="workspace">
         <nav className="sidebar-nav" aria-label="Manager sections">
           {navItems.map(item => (
             <button
@@ -638,29 +710,47 @@ export function App() {
               className={`nav-tab ${activeTab === item.id ? 'active' : ''}`}
               data-desktop-tab={item.id}
               aria-current={activeTab === item.id ? 'page' : undefined}
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => { setActiveTab(item.id); setAnnouncement(''); }}
             >
-              <span>{item.label}</span>
-              {item.count !== undefined && <span className="nav-badge">{item.count}</span>}
+              <span className="nav-tab-label">
+                {item.icon}
+                <span>{item.label}</span>
+              </span>
+              {item.count !== undefined && <span className="nav-badge tabular">{item.count}</span>}
             </button>
           ))}
         </nav>
 
+        <div className="rail-footer">
+          <div className="engine-pill" title="Active download core">
+            <IconCpu size={14} />
+            <span>{isRustEngine ? 'Rust Core Engine' : 'Companion Engine'}</span>
+          </div>
+          {snapshot.state === 'failed' && (
+            <button className="secondary compact" type="button" onClick={() => void handleRestartEngine()} disabled={busy}>
+              Restart engine
+            </button>
+          )}
+        </div>
+        </div>
+      </aside>
+
+      <div className="content-column">
         <main className="main-panel">
           {connectionError && <p className="error banner-alert" role="alert">{connectionError}</p>}
           {actionError && <p className="error banner-alert" role="alert">{actionError}</p>}
           {hasPendingRequest && (
             <div className="pending-review" role="status">
-              <span>A control request outcome is unknown. Check it before submitting new changes.</span>
+              <span>Previous request did not return a confirmation. Check its state before retrying.</span>
               <button className="secondary compact" type="button" onClick={() => void checkRequest()} disabled={busy}>
                 Check request
               </button>
             </div>
           )}
-          <p className="announcement" role="status">{announcement}</p>
+          {announcement && <p className="announcement" role="status">{announcement}</p>}
 
           {snapshot.state === 'failed' && (
-            <div className="card engine-failed-card" role="alert">
+            <div className="panel engine-failed-card" role="alert">
               <p className="error">The background download engine stopped unexpectedly.</p>
               <button className="primary compact" type="button" onClick={() => void handleRestartEngine()} disabled={busy}>
                 Restart engine
@@ -685,6 +775,8 @@ export function App() {
               <AddDownloadCard
                 busy={busy}
                 connected={connected}
+                instanceId={control.capabilities?.instance_id || control.snapshot?.instance_id || null}
+                supportsCustomHeaders={supportsCustomHeaders}
                 defaultFormat={control.snapshot?.settings.values.default_format || ''}
                 downloadDir={control.snapshot?.settings.values.download_dir || ''}
                 hasPendingRequest={hasPendingRequest}
@@ -747,11 +839,13 @@ export function App() {
             <BrowserView
               browserConnection={snapshot.browser_connection}
               browserConnectionError={snapshot.browser_connection_error}
+              lastBrowserHandshake={snapshot.last_browser_handshake}
               application={application}
               applicationError={snapshot.application_error}
               busy={busy}
               activeDownloads={activeDownloads}
               onSetBrowserConnection={setBrowserConnection}
+              onUpdateBrowserConnection={handleBrowserConnectionUpdated}
               onInstallAppImage={installAppImage}
               onOpenSoftwareManager={openAppCenter}
               onConfirmRemoval={confirmRemoval}
@@ -763,37 +857,41 @@ export function App() {
               report={diagnostics}
               loading={diagnosticsLoading}
               busy={busy}
+              toolBusy={toolBusy}
+              toolProgress={toolProgress}
               onRefresh={refreshDiagnostics}
               onRestartEngine={handleRestartEngine}
               onExportDiagnostics={handleExportDiagnostics}
+              onInstallTool={handleInstallTool}
+              onRemoveTool={handleRemoveTool}
             />
           )}
         </main>
-      </div>
 
-      <footer className="footer">
-        <p>
-          {snapshot.tray_available && desktopPrefs?.close_to_tray !== false
-            ? 'Closing this window keeps VidGrab running in the tray.'
-            : !snapshot.tray_available
-            ? 'This desktop has no tray. Keep this window open; use Quit VidGrab to close the app.'
-            : 'Closing this window quits VidGrab.'}
-        </p>
-        <button
-          className="secondary"
-          type="button"
-          onClick={() => {
-            if (activeDownloads) {
-              confirmQuitDialog.current?.showModal();
-            } else {
-              void quit();
-            }
-          }}
-          disabled={busy}
-        >
-          Quit VidGrab
-        </button>
-      </footer>
+        <footer className="footer">
+          <p>
+            {snapshot.tray_available && desktopPrefs?.close_to_tray !== false
+              ? 'Closing this window keeps VidGrab running in the tray.'
+              : !snapshot.tray_available
+              ? 'This desktop has no tray. Keep this window open; use Quit VidGrab to close the app.'
+              : 'Closing this window quits VidGrab.'}
+          </p>
+          <button
+            className="ghost compact"
+            type="button"
+            onClick={() => {
+              if (activeDownloads) {
+                confirmQuitDialog.current?.showModal();
+              } else {
+                void quit();
+              }
+            }}
+            disabled={busy}
+          >
+            Quit VidGrab
+          </button>
+        </footer>
+      </div>
 
       <dialog className="removal-dialog" ref={removalDialog} aria-labelledby="remove-title" aria-describedby="remove-description">
         <h2 id="remove-title">{application?.kind === 'appimage' ? 'Remove the installed copy?' : 'Prepare to remove VidGrab?'}</h2>
@@ -816,16 +914,24 @@ export function App() {
         </div>
       </dialog>
 
-      <dialog className="removal-dialog" ref={confirmQuitDialog} aria-labelledby="confirm-quit-title" aria-describedby="confirm-quit-description">
-        <h2 id="confirm-quit-title">Quit while downloads are active?</h2>
-        <p id="confirm-quit-description">
-          Active downloads will be interrupted safely and can be resumed when VidGrab opens again.
+      <dialog className="removal-dialog" ref={confirmQuitDialog} aria-labelledby="quit-title" aria-describedby="quit-description">
+        <h2 id="quit-title">Quit VidGrab while downloads are active?</h2>
+        <p id="quit-description">
+          Active downloads will pause or stop safely and resume when you reopen VidGrab.
         </p>
         <div className="dialog-actions">
-          <button className="secondary" type="button" autoFocus onClick={() => confirmQuitDialog.current?.close()}>
+          <button className="secondary" type="button" autoFocus onClick={() => confirmQuitDialog.current?.close()} disabled={busy}>
             Keep running
           </button>
-          <button className="secondary critical" type="button" onClick={() => { confirmQuitDialog.current?.close(); void quit(); }}>
+          <button
+            className="secondary critical"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              confirmQuitDialog.current?.close();
+              void quit();
+            }}
+          >
             Quit VidGrab
           </button>
         </div>

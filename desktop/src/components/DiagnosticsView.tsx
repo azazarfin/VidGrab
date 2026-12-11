@@ -1,27 +1,80 @@
 import { useState } from 'react';
-import type { FullDiagnosticsReport } from '../protocol';
+import type { FullDiagnosticsReport, ManagedToolInfo, ToolProgressEvent } from '../protocol';
 import { formatBytes } from './format';
 
 interface Props {
   report: FullDiagnosticsReport | null;
   loading: boolean;
   busy: boolean;
+  toolBusy: string | null;
+  toolProgress: ToolProgressEvent | null;
   onRefresh: () => Promise<void>;
   onRestartEngine: () => Promise<void>;
   onExportDiagnostics: () => Promise<void>;
+  onInstallTool: (tool: 'yt-dlp' | 'ffmpeg' | 'all') => Promise<void>;
+  onRemoveTool: (tool: 'yt-dlp' | 'ffmpeg') => Promise<void>;
+}
+
+function fallbackToolsFromReport(report: FullDiagnosticsReport | null): ManagedToolInfo[] {
+  const checks = report && 'component_checks' in report.engine ? report.engine.component_checks : [];
+  const ytdlp = checks.find(c => c.name === 'yt-dlp');
+  const ffmpeg = checks.find(c => c.name === 'ffmpeg');
+  return [
+    {
+      id: 'yt-dlp',
+      name: 'yt-dlp',
+      description: 'Unlocks YouTube and 1,800+ video sites (direct & HLS streams already run natively in Rust)',
+      installed: Boolean(ytdlp?.available),
+      managed: false,
+      source: ytdlp?.available ? 'system' : 'missing',
+      version: ytdlp?.version ?? null,
+      path: null,
+      download_size_hint: '~30 MB',
+      license: 'The Unlicense',
+      supported_on_platform: true,
+    },
+    {
+      id: 'ffmpeg',
+      name: 'FFmpeg & ffprobe',
+      description: 'Unlocks MP4/MKV container remuxing, separate audio+video merging, and MP3/AAC extraction',
+      installed: Boolean(ffmpeg?.available),
+      managed: false,
+      source: ffmpeg?.available ? 'system' : 'missing',
+      version: ffmpeg?.version ?? null,
+      path: null,
+      download_size_hint: '~85 MB',
+      license: 'GPL-3.0',
+      supported_on_platform: true,
+    },
+  ];
+}
+
+function sourceBadgeLabel(tool: ManagedToolInfo): string {
+  if (!tool.installed) return 'Not installed';
+  if (tool.source === 'managed') return 'Managed';
+  if (tool.source === 'bundled') return 'Bundled';
+  return 'System PATH';
 }
 
 export function DiagnosticsView({
   report,
   loading,
   busy,
+  toolBusy,
+  toolProgress,
   onRefresh,
   onRestartEngine,
   onExportDiagnostics,
+  onInstallTool,
+  onRemoveTool,
 }: Props) {
   const [copyStatus, setCopyStatus] = useState('');
   const engine = report && 'component_checks' in report.engine ? report.engine : null;
   const engineError = report && 'error' in report.engine ? report.engine.error : null;
+  const managedTools = report?.optional_tools?.tools?.length
+    ? report.optional_tools.tools
+    : fallbackToolsFromReport(report);
+  const missingSupportedCount = managedTools.filter(t => !t.installed && t.supported_on_platform).length;
 
   async function handleCopyDiagnostics() {
     if (!report) return;
@@ -63,7 +116,7 @@ export function DiagnosticsView({
             </p>
           </div>
           <div className="inline-actions">
-            <button className="secondary compact" type="button" onClick={() => void onRefresh()} disabled={busy || loading}>
+            <button className="secondary compact" type="button" onClick={() => void onRefresh()} disabled={busy || loading || Boolean(toolBusy)}>
               {loading ? 'Checking…' : 'Refresh'}
             </button>
             <button className="secondary compact" type="button" onClick={() => void handleCopyDiagnostics()} disabled={busy || !report}>
@@ -72,7 +125,7 @@ export function DiagnosticsView({
             <button className="secondary compact" type="button" onClick={() => void onExportDiagnostics()} disabled={busy}>
               Export report…
             </button>
-            <button className="secondary compact critical" type="button" onClick={() => void onRestartEngine()} disabled={busy}>
+            <button className="secondary compact critical" type="button" onClick={() => void onRestartEngine()} disabled={busy || Boolean(toolBusy)}>
               Restart engine
             </button>
           </div>
@@ -137,6 +190,103 @@ export function DiagnosticsView({
         )}
 
         {engineError && <p className="error" role="alert">Engine diagnostics unavailable: {engineError}</p>}
+      </section>
+
+      <section className="card optional-tools-card" aria-labelledby="optional-tools-heading">
+        <div className="card-header">
+          <div>
+            <h3 id="optional-tools-heading">Optional media tools (on-demand)</h3>
+            <p className="helper">
+              Direct HTTP and HLS streams run natively in Rust. Download SHA-256-verified sidecars into VidGrab&apos;s local tool folder whenever you want YouTube extraction or remuxing.
+            </p>
+          </div>
+          {missingSupportedCount > 0 && (
+            <div className="inline-actions">
+              <button
+                className="primary compact"
+                type="button"
+                disabled={busy || Boolean(toolBusy)}
+                onClick={() => void onInstallTool('all')}
+              >
+                {toolBusy === 'all' ? 'Installing…' : `Install missing (${missingSupportedCount})`}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {toolProgress && toolBusy && (
+          <div className="tool-progress-strip" role="status">
+            <div className="tool-progress-head">
+              <span>{toolProgress.message}</span>
+              <span className="tabular muted-soft">
+                {toolProgress.total_bytes
+                  ? `${formatBytes(toolProgress.downloaded_bytes)} / ${formatBytes(toolProgress.total_bytes)}`
+                  : toolProgress.downloaded_bytes > 0
+                  ? formatBytes(toolProgress.downloaded_bytes)
+                  : toolProgress.stage}
+              </span>
+            </div>
+            <progress
+              max={toolProgress.total_bytes || 100}
+              value={toolProgress.total_bytes ? toolProgress.downloaded_bytes : undefined}
+            />
+          </div>
+        )}
+
+        <ul className="optional-tools-list">
+          {managedTools.map(tool => {
+            const isWorking = toolBusy === tool.id || toolBusy === 'all';
+            const canAct = tool.supported_on_platform && !busy && !toolBusy;
+            const toolId = tool.id === 'yt-dlp' ? 'yt-dlp' : 'ffmpeg';
+            return (
+              <li className="optional-tool-row" key={tool.id}>
+                <div className="tool-row-main">
+                  <div className="tool-row-head">
+                    <strong>{tool.name}</strong>
+                    <span className={`tag ${tool.installed ? 'tag-success' : 'tag-muted'}`}>
+                      {sourceBadgeLabel(tool)}
+                    </span>
+                    <span className="tag tag-muted">{tool.license}</span>
+                    <span className="muted-soft tabular">{tool.download_size_hint}</span>
+                  </div>
+                  <p className="helper">{tool.description}</p>
+                  {tool.version && <p className="file-name">{tool.version}</p>}
+                  {tool.path && <p className="file-name">{tool.path}</p>}
+                </div>
+                <div className="tool-row-actions">
+                  {tool.supported_on_platform ? (
+                    <button
+                      className={tool.installed ? 'secondary compact' : 'primary compact'}
+                      type="button"
+                      disabled={!canAct}
+                      onClick={() => void onInstallTool(toolId)}
+                    >
+                      {isWorking
+                        ? 'Working…'
+                        : tool.managed
+                        ? 'Update'
+                        : tool.installed
+                        ? 'Install managed'
+                        : 'Install'}
+                    </button>
+                  ) : (
+                    <span className="tag tag-muted">Use OS package</span>
+                  )}
+                  {tool.managed && (
+                    <button
+                      className="ghost compact critical"
+                      type="button"
+                      disabled={busy || Boolean(toolBusy)}
+                      onClick={() => void onRemoveTool(toolId)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
       </section>
 
       {engine && (

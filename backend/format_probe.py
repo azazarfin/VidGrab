@@ -75,8 +75,12 @@ def _run_probe(url: str, runtime: RuntimeConfig, *, request_context=None, cancel
         ydl_opts['ffmpeg_location'] = str(Path(components['ffmpeg']).parent)
         ydl_opts['js_runtimes'] = {'deno': {'path': components['deno']}}
     if auth_context is not None:
-        ydl_opts['http_headers'] = {key: value for key, value in
-                                   (("User-Agent", auth_context.get("user_agent")), ("Referer", auth_context.get("referer"))) if value}
+        http_headers = {key: value for key, value in
+                        (("User-Agent", auth_context.get("user_agent")), ("Referer", auth_context.get("referer"))) if value}
+        for name, value in (auth_context.get("headers") or {}).items():
+            if value:
+                http_headers[name] = value
+        ydl_opts['http_headers'] = http_headers
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         if auth_context is not None:
             for cookie in auth_context['cookies']:
@@ -87,8 +91,12 @@ def _run_probe(url: str, runtime: RuntimeConfig, *, request_context=None, cancel
                     cookie.get('secure', False), int(expiry) if expiry else None, not bool(expiry), None, None, {}, False))
         if request_context is None:
             raise ValueError("Probing requires an initialized runtime owner")
-        budget = install_request_budget(ydl, runtime, request_context, cancelled,
-                                        credential_url=auth_context.get('scope_url') if auth_context else None)
+        budget = install_request_budget(
+            ydl, runtime, request_context, cancelled,
+            credential_url=auth_context.get('scope_url') if auth_context else None,
+            allowed_header_hosts=auth_context.get('allowed_header_hosts') if auth_context else None,
+            custom_header_names=list((auth_context.get('headers') or {}).keys()) if auth_context else None,
+        )
         try:
             info = ydl.extract_info(url, download=False)
             budget.check()
