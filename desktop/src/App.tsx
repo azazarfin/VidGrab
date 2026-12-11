@@ -891,6 +891,7 @@ export function App() {
             <BrowserView
               browserConnection={snapshot.browser_connection}
               browserConnectionError={snapshot.browser_connection_error}
+              extensionAssets={snapshot.extension_assets}
               lastBrowserHandshake={snapshot.last_browser_handshake}
               application={application}
               applicationError={snapshot.application_error}

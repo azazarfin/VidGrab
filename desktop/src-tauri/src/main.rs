@@ -141,6 +141,9 @@ async fn companion_status(state: State<'_, DesktopState>) -> Result<Value, Strin
     let mut value = tauri::async_runtime::spawn_blocking(move || command(&config, "status", Default::default()))
         .await.map_err(|_| "The status request failed".to_owned())??;
     value["tray_available"] = json!(tray);
+    if let Some(assets) = installation::extension_install::locate_assets(&state.config.app, &state.config.engine) {
+        value["extension_assets"] = json!(assets);
+    }
     if let Some(registration) = state.registration.clone() {
         let information = tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
             let selected = registration.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
@@ -1195,31 +1198,17 @@ fn parse_request_snippet(input: String) -> Option<Value> {
     vidgrab_supervisor::parse_curl_command(&input).map(|parsed| json!(parsed))
 }
 
-#[tauri::command]
-async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<String, String> {
-    let app_dir = state.config.app.parent().map(PathBuf::from);
-    let candidate = [
-        app_dir.as_ref().map(|d| d.join("extension")),
-        app_dir.as_ref().and_then(|d| d.parent()).map(|d| d.join("share/vidgrab/extension")),
-        app_dir.as_ref().and_then(|d| d.parent()).map(|d| d.join("Resources/extension")),
-        std::env::current_dir().ok().map(|d| d.join("extension")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| p.is_dir())
-    .ok_or_else(|| "Extension folder could not be located on disk; download the packaged extension archive from Releases.".to_owned())?;
-
-    let resolved = candidate.canonicalize().unwrap_or(candidate);
+fn open_path_in_file_manager(resolved: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let uri = gio::File::for_path(&resolved).uri();
+        let uri = gio::File::for_path(resolved).uri();
         gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
             .map_err(|error| error.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
         let status = std::process::Command::new("open")
-            .arg(&resolved)
+            .arg(resolved)
             .status()
             .map_err(|error| error.to_string())?;
         if !status.success() {
@@ -1231,7 +1220,7 @@ async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<Strin
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null;
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let normalized = vidgrab_supervisor::normalize_windows_shell_path(&resolved);
+        let normalized = vidgrab_supervisor::normalize_windows_shell_path(resolved);
         let verb: Vec<u16> = "open\0".encode_utf16().collect();
         let target: Vec<u16> = normalized.as_os_str().encode_wide().chain([0]).collect();
         let result = unsafe {
@@ -1241,6 +1230,111 @@ async fn reveal_extension_folder(state: State<'_, DesktopState>) -> Result<Strin
             return Err("Could not open the extension folder".to_owned());
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn extension_install_info(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let app = state.config.app.clone();
+    let engine = state.config.engine.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let assets = installation::extension_install::locate_assets(&app, &engine);
+        Ok(json!({
+            "available": assets.is_some(),
+            "assets": assets,
+        }))
+    })
+    .await
+    .map_err(|_| "Failed inspecting packaged extension assets".to_owned())?
+}
+
+#[tauri::command]
+async fn install_browser_extension(
+    browser_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    let app = state.config.app.clone();
+    let engine = state.config.engine.clone();
+    let registration = state.registration.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let assets = installation::extension_install::locate_assets(&app, &engine);
+        let mut updated_connection: Option<Value> = None;
+        let mut bridge_error: Option<String> = None;
+
+        let dirs = if let Some(reg) = registration.as_ref() {
+            let selected = reg.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
+            let current = installation::connection_status(&selected.0, &selected.1).ok();
+            let needs_connect = match current.as_ref() {
+                Some(status) => {
+                    !status.enabled
+                        || !status.bridge_ready
+                        || status
+                            .browsers
+                            .iter()
+                            .find(|b| b.id == browser_id)
+                            .is_some_and(|b| b.state == ManifestState::Missing)
+                }
+                None => true,
+            };
+            if needs_connect {
+                let mut ids = vec![browser_id.clone()];
+                #[cfg(windows)]
+                {
+                    for core in ["chrome", "firefox"] {
+                        if !ids.iter().any(|item| item == core) {
+                            ids.push(core.to_owned());
+                        }
+                    }
+                }
+                match installation::connect_selected(&selected.0, &selected.1, Some(&ids), None) {
+                    Ok(conn) => updated_connection = Some(json!(conn)),
+                    Err(error) => {
+                        bridge_error = Some(error.to_string());
+                        if let Some(prev) = current {
+                            updated_connection = Some(json!(prev));
+                        }
+                    }
+                }
+            } else if let Some(prev) = current {
+                updated_connection = Some(json!(prev));
+            }
+            selected.1.clone()
+        } else {
+            UserDirs::from_env().map_err(|error| error.to_string())?
+        };
+
+        let plan = installation::extension_install::install_for_browser(&browser_id, &dirs, assets.as_ref())
+            .map_err(|error| error.to_string())?;
+        let mut folder_opened = false;
+        if plan.mode == "unpacked_guided" {
+            if let Some(folder) = plan.folder_path.as_deref() {
+                folder_opened = open_path_in_file_manager(Path::new(folder)).is_ok();
+            }
+        }
+        Ok(json!({
+            "plan": plan,
+            "folder_opened": folder_opened,
+            "browser_connection": updated_connection,
+            "bridge_error": bridge_error,
+        }))
+    })
+    .await
+    .map_err(|_| "Extension installation helper failed".to_owned())?
+}
+
+#[tauri::command]
+async fn reveal_extension_folder(
+    family: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    let assets = installation::extension_install::locate_assets(&state.config.app, &state.config.engine)
+        .ok_or_else(|| "Extension folder could not be located on disk; download the packaged extension archive from Releases.".to_owned())?;
+    let resolved = if family.as_deref() == Some("firefox") {
+        assets.firefox_dir.unwrap_or(assets.root)
+    } else {
+        assets.chromium_dir
+    };
+    open_path_in_file_manager(&resolved)?;
     Ok(resolved.to_string_lossy().into_owned())
 }
 
@@ -1375,6 +1469,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             connect_selected_browsers,
             detect_browsers,
             parse_request_snippet,
+            extension_install_info,
+            install_browser_extension,
             reveal_extension_folder,
             install_appimage,
             remove_application,

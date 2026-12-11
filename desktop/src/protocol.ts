@@ -86,6 +86,37 @@ export interface LegacyConfigImport {
   warnings: string[];
 }
 
+export interface ExtensionAssetsInfo {
+  root: string;
+  chromium_dir: string;
+  firefox_dir?: string | null;
+  firefox_zip?: string | null;
+  firefox_signed_xpi?: string | null;
+  chrome_store_id?: string | null;
+  edge_store_id?: string | null;
+  firefox_amo_url?: string | null;
+}
+
+export interface ExtensionInstallPlan {
+  browser_id: string;
+  browser_name: string;
+  family: 'chromium' | 'firefox' | string;
+  mode: 'store_external' | 'firefox_signed_xpi' | 'firefox_amo' | 'unpacked_guided' | string;
+  registered_external: boolean;
+  browser_launched: boolean;
+  folder_path?: string | null;
+  extensions_url: string;
+  store_url?: string | null;
+  message: string;
+}
+
+export interface ExtensionInstallResult {
+  plan: ExtensionInstallPlan;
+  folder_opened: boolean;
+  browser_connection?: BrowserConnection | null;
+  bridge_error?: string | null;
+}
+
 export interface Snapshot {
   state: 'starting' | 'ready' | 'recovering' | 'failed';
   engine_mode?: 'rust-embedded' | 'external' | string;
@@ -100,6 +131,7 @@ export interface Snapshot {
   rollback_notice?: string | null;
   browser_connection?: BrowserConnection;
   browser_connection_error?: string;
+  extension_assets?: ExtensionAssetsInfo;
   application?: ApplicationStatus;
   application_error?: string;
 }
@@ -266,8 +298,12 @@ export function detectBrowsersNative(): Promise<{
   return invoke('detect_browsers');
 }
 
-export function revealExtensionFolderNative(): Promise<string> {
-  return invoke<string>('reveal_extension_folder');
+export function revealExtensionFolderNative(family?: 'chromium' | 'firefox'): Promise<string> {
+  return invoke<string>('reveal_extension_folder', family ? { family } : {});
+}
+
+export function installBrowserExtensionNative(browserId: string): Promise<ExtensionInstallResult> {
+  return invoke<ExtensionInstallResult>('install_browser_extension', { browserId });
 }
 
 export function installAppImageNative(): Promise<ApplicationStatus> {

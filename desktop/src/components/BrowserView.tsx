@@ -1,11 +1,22 @@
 import { useEffect, useState } from 'react';
-import type { ApplicationStatus, BrowserConnection, BrowserTargetStatus } from '../protocol';
-import { connectSelectedBrowsersNative, detectBrowsersNative, revealExtensionFolderNative } from '../protocol';
-import { IconCheck, IconCopy, IconFolder, IconGlobe, IconPlus, IconX } from './Icons';
+import type {
+  ApplicationStatus,
+  BrowserConnection,
+  BrowserTargetStatus,
+  ExtensionAssetsInfo,
+} from '../protocol';
+import {
+  connectSelectedBrowsersNative,
+  detectBrowsersNative,
+  installBrowserExtensionNative,
+  revealExtensionFolderNative,
+} from '../protocol';
+import { IconCheck, IconCopy, IconDownload, IconFolder, IconGlobe, IconPlus, IconX } from './Icons';
 
 interface Props {
   browserConnection?: BrowserConnection;
   browserConnectionError?: string;
+  extensionAssets?: ExtensionAssetsInfo;
   lastBrowserHandshake?: number | null;
   application?: ApplicationStatus;
   applicationError?: string;
@@ -35,6 +46,7 @@ function formatHandshake(epochSecs?: number | null): string {
 export function BrowserView({
   browserConnection,
   browserConnectionError,
+  extensionAssets,
   lastBrowserHandshake,
   application,
   applicationError,
@@ -52,6 +64,7 @@ export function BrowserView({
   const [wizardMessage, setWizardMessage] = useState('');
   const [wizardError, setWizardError] = useState('');
   const [working, setWorking] = useState(false);
+  const [installingBrowser, setInstallingBrowser] = useState<string | null>(null);
 
   const browsers: BrowserTargetStatus[] = browserConnection?.browsers?.length
     ? browserConnection.browsers
@@ -100,6 +113,14 @@ export function BrowserView({
   const customOrigins = browserConnection?.custom_chrome_origins || [];
   const hasFlatpakFirefox = browsers.some(b => b.id === 'firefox_flatpak' && b.installed);
   const handshakeLive = Boolean(lastBrowserHandshake);
+  const primaryChromium = browsers.find(b => b.family === 'chromium' && b.installed)
+    || browsers.find(b => b.id === 'chrome')
+    || { id: 'chrome', name: 'Google Chrome', family: 'chromium', installed: false, state: 'missing' as const, manifest_path: '' };
+  const primaryFirefox = browsers.find(b => b.family === 'firefox' && b.installed)
+    || browsers.find(b => b.id === 'firefox')
+    || { id: 'firefox', name: 'Mozilla Firefox', family: 'firefox', installed: false, state: 'missing' as const, manifest_path: '' };
+  const hasChromiumStore = Boolean(extensionAssets?.chrome_store_id || extensionAssets?.edge_store_id);
+  const hasSignedFirefox = Boolean(extensionAssets?.firefox_signed_xpi || extensionAssets?.firefox_amo_url);
 
   async function copyText(text: string, label: string) {
     try {
@@ -111,14 +132,60 @@ export function BrowserView({
     }
   }
 
-  async function handleOpenExtensionFolder() {
+  async function handleOpenExtensionFolder(family?: 'chromium' | 'firefox') {
     setWizardError('');
     setWizardMessage('');
     try {
-      const folder = await revealExtensionFolderNative();
-      setWizardMessage(`Opened extension folder: ${folder}`);
+      const folder = await revealExtensionFolderNative(family);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(folder);
+        copied = true;
+      } catch {
+        // Clipboard permission is optional.
+      }
+      setWizardMessage(
+        copied
+          ? `Opened extension folder (${folder}) and copied its path to the clipboard.`
+          : `Opened extension folder: ${folder}`,
+      );
     } catch (reason) {
       setWizardError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function handleInstallExtension(browserId: string) {
+    setInstallingBrowser(browserId);
+    setWorking(true);
+    setWizardError('');
+    setWizardMessage('');
+    try {
+      const result = await installBrowserExtensionNative(browserId);
+      if (result.browser_connection) {
+        onUpdateBrowserConnection?.(result.browser_connection);
+      }
+      if (result.bridge_error) {
+        setWizardError(result.bridge_error);
+      }
+      let copied = false;
+      if (result.plan.mode === 'unpacked_guided' && result.plan.folder_path) {
+        try {
+          await navigator.clipboard.writeText(result.plan.folder_path);
+          copied = true;
+        } catch {
+          // Clipboard permission is optional.
+        }
+      }
+      setWizardMessage(
+        copied
+          ? `${result.plan.message} Folder path copied to clipboard.`
+          : result.plan.message,
+      );
+    } catch (reason) {
+      setWizardError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setInstallingBrowser(null);
+      setWorking(false);
     }
   }
 
@@ -221,6 +288,18 @@ export function BrowserView({
                           <span className={`tag ${item.state === 'registered' ? 'tag-accent' : item.state === 'conflict' ? 'tag-error' : 'tag-muted'}`}>
                             {BROWSER_STATES[item.state]}
                           </span>
+                          {item.installed && (
+                            <button
+                              className="secondary compact"
+                              type="button"
+                              disabled={busy || working}
+                              data-install-browser={item.id}
+                              onClick={() => void handleInstallExtension(item.id)}
+                            >
+                              <IconDownload size={13} />
+                              <span>{installingBrowser === item.id ? 'Opening…' : 'Install extension'}</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -288,7 +367,7 @@ export function BrowserView({
           {browserConnectionError && <p className="error" role="alert">{browserConnectionError}</p>}
         </div>
 
-        {/* Step 2: Crystal-clear extension install + custom unpacked ID authorization */}
+        {/* Step 2: 1-click extension installer + custom unpacked ID authorization */}
         <div className="wizard-step">
           <div className="step-header">
             <span className={`step-badge ${handshakeLive ? 'done' : ''}`}>
@@ -297,7 +376,7 @@ export function BrowserView({
             <div>
               <h3>Install the VidGrab browser extension</h3>
               <p className="helper">
-                Registering the native bridge does not add the toolbar icon automatically—install or load the extension in your browser once.
+                VidGrab bundles ready-to-load Chromium and Firefox extensions inside the app. Use <strong>Install</strong> below to connect the bridge, open your browser, and load the extension in one step.
               </p>
             </div>
           </div>
@@ -305,15 +384,35 @@ export function BrowserView({
           <div className="extension-install-columns">
             <div className="install-guide-col">
               <h4>Chrome, Brave, Edge, Chromium &amp; Vivaldi</h4>
-              <ol className="clean-steps">
-                <li>Open <code>chrome://extensions</code> (or <code>brave://extensions</code> / <code>edge://extensions</code>).</li>
-                <li>Turn on <strong>Developer mode</strong> in the top right.</li>
-                <li>Click <strong>Load unpacked</strong> and select the VidGrab <code>extension/</code> folder.</li>
-              </ol>
+              {hasChromiumStore ? (
+                <ol className="clean-steps">
+                  <li>Click <strong>Install in {primaryChromium.name}</strong> to register the external extension and open the store prompt.</li>
+                  <li>Click <strong>Add / Enable extension</strong> when your browser prompts you.</li>
+                </ol>
+              ) : (
+                <ol className="clean-steps">
+                  <li>Click <strong>Install in {primaryChromium.name}</strong> — VidGrab registers the bridge, opens <code>chrome://extensions</code>, opens the bundled <code>chromium/</code> folder, and copies its path.</li>
+                  <li>Turn on <strong>Developer mode</strong> (top right), click <strong>Load unpacked</strong>, and press <strong>Ctrl+V</strong> to select the folder.</li>
+                </ol>
+              )}
               <div className="inline-actions">
-                <button className="secondary compact" type="button" onClick={() => void handleOpenExtensionFolder()}>
+                <button
+                  className="primary compact"
+                  type="button"
+                  disabled={busy || working}
+                  onClick={() => void handleInstallExtension(primaryChromium.id)}
+                >
+                  <IconDownload size={14} />
+                  <span>{installingBrowser === primaryChromium.id ? 'Opening…' : `Install in ${primaryChromium.name}`}</span>
+                </button>
+                <button
+                  className="secondary compact"
+                  type="button"
+                  disabled={busy || working}
+                  onClick={() => void handleOpenExtensionFolder('chromium')}
+                >
                   <IconFolder size={14} />
-                  <span>Open extension folder</span>
+                  <span>Open Chromium folder</span>
                 </button>
                 <button className="ghost compact" type="button" onClick={() => void copyText(chromeId, 'Chrome extension ID')}>
                   <IconCopy size={14} />
@@ -324,12 +423,36 @@ export function BrowserView({
 
             <div className="install-guide-col">
               <h4>Firefox, Zen &amp; LibreWolf</h4>
-              <ol className="clean-steps">
-                <li>Open <code>about:addons</code> (for signed <code>.xpi</code>) or <code>about:debugging#/runtime/this-firefox</code>.</li>
-                <li>Choose <strong>Install Add-on From File…</strong> or <strong>Load Temporary Add-on…</strong></li>
-                <li>Pick <code>vidgrab-firefox-extension.xpi</code> or <code>extension/manifest.firefox.json</code>.</li>
-              </ol>
+              {hasSignedFirefox ? (
+                <ol className="clean-steps">
+                  <li>Click <strong>Install in {primaryFirefox.name}</strong> — VidGrab sideloads the signed add-on and opens Firefox’s confirmation prompt.</li>
+                  <li>Click <strong>Add</strong> when Firefox asks to install VidGrab.</li>
+                </ol>
+              ) : (
+                <ol className="clean-steps">
+                  <li>Click <strong>Install in {primaryFirefox.name}</strong> — VidGrab registers the bridge, opens <code>about:debugging#/runtime/this-firefox</code>, opens the bundled <code>firefox/</code> folder, and copies its path.</li>
+                  <li>Click <strong>Load Temporary Add-on…</strong> and pick <code>manifest.json</code> inside that folder.</li>
+                </ol>
+              )}
               <div className="inline-actions">
+                <button
+                  className="primary compact"
+                  type="button"
+                  disabled={busy || working}
+                  onClick={() => void handleInstallExtension(primaryFirefox.id)}
+                >
+                  <IconDownload size={14} />
+                  <span>{installingBrowser === primaryFirefox.id ? 'Opening…' : `Install in ${primaryFirefox.name}`}</span>
+                </button>
+                <button
+                  className="secondary compact"
+                  type="button"
+                  disabled={busy || working}
+                  onClick={() => void handleOpenExtensionFolder('firefox')}
+                >
+                  <IconFolder size={14} />
+                  <span>Open Firefox folder</span>
+                </button>
                 <button className="ghost compact" type="button" onClick={() => void copyText(firefoxId, 'Firefox add-on ID')}>
                   <IconCopy size={14} />
                   <span>Copy add-on ID ({firefoxId})</span>

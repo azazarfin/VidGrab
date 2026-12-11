@@ -5,6 +5,7 @@ pub mod application;
 #[path = "installation/macos_application.rs"]
 pub mod application;
 pub mod autostart;
+pub mod extension_install;
 #[cfg(windows)]
 #[path = "installation/windows_application.rs"]
 pub mod application;

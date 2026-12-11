@@ -37,6 +37,9 @@ class ComponentPackagingTests(OfflineTestCase):
         self.assertEqual((tauri / "resources" / "engine" / "_internal" / "tools" / "ffmpeg").read_bytes(), b"bundled-ffmpeg")
         for notice in ("LICENSE", "THIRD_PARTY.md", "GPLv3.ffmpeg.txt", "FONTS_LICENSE.txt"):
             self.assertEqual((tauri / "resources" / "notices" / notice).read_text(encoding="utf-8"), f"notice:{notice}\n")
+        self.assertTrue((tauri / "resources" / "extension" / "chromium" / "manifest.json").is_file())
+        self.assertTrue((tauri / "resources" / "extension" / "firefox" / "manifest.json").is_file())
+        self.assertTrue((tauri / "resources" / "extension" / "vidgrab-firefox-extension.zip").is_file())
         native = tauri / "binaries" / "vidgrab-native-host-x86_64-unknown-linux-gnu"
         self.assertEqual(native.read_bytes(), b"native-host")
         if os.name != "nt":

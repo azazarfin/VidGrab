@@ -25,7 +25,8 @@
     "externalBin": ["binaries/vidgrab-native-host"],
     "resources": {
       "resources/engine/": "engine/",
-      "resources/notices/": "notices/"
+      "resources/notices/": "notices/",
+      "resources/extension/": "extension/"
     },
     "linux": {
       "deb": {
