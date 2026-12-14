@@ -7,7 +7,7 @@
 
   function scope() { return { page_url: location.href, frame_url: location.href }; }
   function currentTitle(fallback = 'Embedded media') {
-    if (media.youtubeVideoId?.(location.href)) {
+    if (media.youtubeVideoId?.(location.href) && typeof document.querySelector === 'function') {
       const heading = document.querySelector('ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata, #title h1 yt-formatted-string');
       const headingText = heading?.textContent?.replace(/\s+/gu, ' ').trim();
       if (headingText) return headingText.slice(0, 512);

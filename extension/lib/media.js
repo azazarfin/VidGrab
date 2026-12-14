@@ -13,15 +13,15 @@
     const host = parsed.hostname.toLowerCase();
     if (host === 'youtu.be') {
       const seg = parsed.pathname.split('/').filter(Boolean)[0] || '';
-      return /^[A-Za-z0-9_-]{6,20}$/u.test(seg) ? seg : null;
+      return /^[A-Za-z0-9_-]{1,64}$/u.test(seg) ? seg : null;
     }
     if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com'
         || host === 'music.youtube.com' || host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com') {
       if (parsed.pathname === '/watch') {
         const v = parsed.searchParams.get('v') || '';
-        return /^[A-Za-z0-9_-]{6,20}$/u.test(v) ? v : null;
+        return /^[A-Za-z0-9_-]{1,64}$/u.test(v) ? v : null;
       }
-      const match = /^\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{6,20})/u.exec(parsed.pathname);
+      const match = /^\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{1,64})/u.exec(parsed.pathname);
       return match ? match[1] : null;
     }
     return null;
