@@ -377,7 +377,7 @@ impl Owner {
             if !self.engine.is_embedded()
                 && self.engine.state == "ready"
                 && external_active.load(Ordering::Acquire)
-                && last_external_push.elapsed() >= Duration::from_millis(650)
+                && last_external_push.elapsed() >= Duration::from_millis(300)
             {
                 last_external_push = std::time::Instant::now();
                 notify(UiEvent::EngineChanged("downloads"));
@@ -441,13 +441,23 @@ impl Owner {
                                                 Ok(data) => {
                                                     if request.op == "status" {
                                                         if let Some(active) = data.get("downloads_active").and_then(serde_json::Value::as_bool) {
-                                                            ext_active.store(active, Ordering::Release);
+                                                            let prev = ext_active.swap(active, Ordering::AcqRel);
+                                                            if prev != active {
+                                                                notify_worker(UiEvent::EngineChanged("downloads"));
+                                                            }
                                                         }
                                                     } else if request.op == "v1.request" && !client.is_embedded {
                                                         if let Some(op_name) = request.params.get("operation").and_then(serde_json::Value::as_str) {
                                                             match op_name {
                                                                 "downloads.enqueue" | "downloads.action" | "downloads.authenticate" | "downloads.clear_history" => {
-                                                                    if op_name == "downloads.enqueue" {
+                                                                    let activates_worker = op_name == "downloads.enqueue"
+                                                                        || op_name == "downloads.authenticate"
+                                                                        || (op_name == "downloads.action"
+                                                                            && matches!(
+                                                                                request.params.get("params").and_then(|p| p.get("action")).and_then(serde_json::Value::as_str),
+                                                                                Some("resume" | "retry")
+                                                                            ));
+                                                                    if activates_worker {
                                                                         ext_active.store(true, Ordering::Release);
                                                                     }
                                                                     notify_worker(UiEvent::EngineChanged("downloads"));
@@ -619,7 +629,10 @@ impl Owner {
                                 Ok(data) => {
                                     if request.op == "status" {
                                         if let Some(active) = data.get("downloads_active").and_then(serde_json::Value::as_bool) {
-                                            external_active.store(active, Ordering::Release);
+                                            let prev = external_active.swap(active, Ordering::AcqRel);
+                                            if prev != active {
+                                                notify(UiEvent::EngineChanged("downloads"));
+                                            }
                                         }
                                     }
                                     protocol::success(&request, if request.op == "status" { with_handshake(data) } else { data })

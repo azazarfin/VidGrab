@@ -35,6 +35,7 @@ interface Props {
   onLoadMore: (scope: 'active' | 'all') => Promise<void>;
   onReveal: (jobId: string) => Promise<void>;
   onOpen: (jobId: string) => Promise<void>;
+  onOpenHistory?: () => void;
 }
 
 const ACTIVE_STATUSES = new Set(['queued', 'probing', 'downloading', 'postprocessing', 'pausing', 'retry_wait', 'waiting_children', 'waiting_for_children']);
@@ -59,6 +60,7 @@ export function QueueView({
   onLoadMore,
   onReveal,
   onOpen,
+  onOpenHistory,
 }: Props) {
   const [filter, setFilter] = useState<QueueFilter>('unfinished');
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
@@ -73,6 +75,9 @@ export function QueueView({
   });
 
   const shownCount = filter === 'all' ? jobs : visibleJobs;
+  const recentJobs = filter === 'unfinished' && shownCount.length === 0
+    ? jobs.filter(job => ['complete', 'failed', 'cancelled'].includes(job.status)).slice(0, 5)
+    : [];
 
   return (
     <section className="panel queue" aria-labelledby="downloads-title">
@@ -119,7 +124,13 @@ export function QueueView({
             const canSchedule = ['queued', 'scheduled', 'paused', 'retry_wait'].includes(job.status);
             const speedText = job.status === 'downloading' ? formatSpeed(job.speed) : '';
             const etaText = job.status === 'downloading' ? formatEta(job.eta) : '';
-            const pctText = `${Math.round(job.progress)}%`;
+            const isIndeterminate = ['probing', 'postprocessing'].includes(job.status)
+              || (job.status === 'downloading' && job.progress <= 0);
+            const pctText = job.status === 'probing'
+              ? 'Inspecting…'
+              : job.status === 'postprocessing'
+              ? 'Merging…'
+              : `${job.progress > 0 && job.progress < 10 ? job.progress.toFixed(1) : Math.round(job.progress)}%`;
 
             return (
               <li className="job" key={job.id} data-status={job.status}>
@@ -155,8 +166,9 @@ export function QueueView({
 
                 {!isTerminal && (
                   <progress
+                    className={isIndeterminate ? 'is-indeterminate' : undefined}
                     max="100"
-                    value={job.progress}
+                    value={isIndeterminate ? undefined : job.progress}
                     aria-label={(job.title || 'Download') + ' progress'}
                   />
                 )}
@@ -321,6 +333,71 @@ export function QueueView({
             );
           })}
         </ul>
+      ) : recentJobs.length > 0 ? (
+        <div className="recent-downloads">
+          <div className="recent-downloads-header">
+            <span className="helper">No active downloads · Showing recent completed items</span>
+            {onOpenHistory && (
+              <button className="link-button" type="button" onClick={onOpenHistory}>
+                View all in History ({counts?.history ?? recentJobs.length})
+              </button>
+            )}
+          </div>
+          <ul className="recent-jobs">
+            {recentJobs.map(job => (
+              <li className="recent-job" key={job.id} data-status={job.status}>
+                <div className="job-row-top">
+                  <div className={`job-icon ${statusTone(job.status)}`} aria-hidden="true">
+                    <IconFilm size={16} />
+                  </div>
+                  <div className="job-heading">
+                    <div className="job-title-line">
+                      <span className="job-title">{job.title || 'Download'}</span>
+                      <span className={`job-status ${statusTone(job.status)}`}>
+                        {JOB_STATUS_LABELS[job.status] || job.status}
+                      </span>
+                    </div>
+                    <div className="job-meta tabular">
+                      {job.file_size !== null && <span className="meta-chip">{formatBytes(job.file_size)}</span>}
+                      {job.completed_at && <span className="meta-chip">{formatTimestamp(job.completed_at)}</span>}
+                    </div>
+                  </div>
+                </div>
+                {job.file_path && <span className="file-name">{job.file_path}</span>}
+                {job.error_code && (
+                  <span className="error">
+                    {job.error_code}{job.error_message ? `: ${job.error_message}` : ''}
+                  </span>
+                )}
+                <div className="job-actions">
+                  {job.status === 'complete' && job.file_path && (
+                    <>
+                      <button className="secondary compact" type="button" onClick={() => onOpen(job.id)} disabled={busy}>
+                        <IconExternalLink size={14} />
+                        <span>Open</span>
+                      </button>
+                      <button className="ghost compact" type="button" onClick={() => onReveal(job.id)} disabled={busy}>
+                        <IconFolder size={14} />
+                        <span>Show in folder</span>
+                      </button>
+                    </>
+                  )}
+                  {['failed', 'cancelled'].includes(job.status) && (
+                    <button
+                      className="secondary compact"
+                      type="button"
+                      disabled={busy || !connected || hasPendingRequest}
+                      onClick={() => onAction(job, 'retry')}
+                    >
+                      <IconRotateCw size={14} />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : (
         <div className="empty-state">
           <p className="empty">No downloads in this view</p>

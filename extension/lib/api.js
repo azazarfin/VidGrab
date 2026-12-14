@@ -468,6 +468,9 @@
           if (previous && previous !== state.snapshot.instance_id) this.contexts.clear();
           this.dispatchEvent(new CustomEvent('snapshot', { detail: state }));
           this.dispatchEvent(new CustomEvent('connection_change', { detail: { connected: true } }));
+          if (this.running && (state.snapshot?.counts?.unfinished ?? 0) > 0) {
+            this.scheduleNextPoll();
+          }
           return state;
         } catch (error) {
           this.dispatchEvent(new CustomEvent('connection_change', { detail: { connected: false, error } }));
@@ -492,14 +495,23 @@
       return state;
     }
 
+    scheduleNextPoll() {
+      if (!this.running) return;
+      clearTimeout(this.timer);
+      const hasActive = (this.session.state.snapshot?.counts?.unfinished ?? 0) > 0;
+      this.timer = setTimeout(() => { void this.pollTick(); }, hasActive ? 400 : 2000);
+    }
+
+    async pollTick() {
+      if (!this.running) return;
+      try { await this.sync(); } catch {}
+      finally { this.scheduleNextPoll(); }
+    }
+
     connect() {
       if (this.running) return;
       this.running = true;
-      const refresh = async () => {
-        try { await this.sync(); } catch {}
-        finally { if (this.running) this.timer = setTimeout(refresh, 2000); }
-      };
-      void refresh();
+      void this.pollTick();
     }
 
     disconnect() { this.running = false; clearTimeout(this.timer); this.contexts.clear(); }

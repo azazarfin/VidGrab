@@ -476,6 +476,22 @@ document.addEventListener("DOMContentLoaded", () => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
   }
 
+  function formatSpeed(bytesPerSec) {
+    if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "";
+    return formatBytes(bytesPerSec, 1) + "/s";
+  }
+
+  function formatEta(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return "";
+    const total = Math.round(seconds);
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hrs > 0) return `${hrs}h ${mins}m`;
+    if (mins > 0) return `${mins}m ${secs}s`;
+    return `${secs}s`;
+  }
+
   function formatDuration(seconds) {
     if (!seconds) return "0:00";
     const hrs = Math.floor(seconds / 3600);
@@ -534,10 +550,39 @@ document.addEventListener("DOMContentLoaded", () => {
     title.title = title.textContent;
     content.appendChild(title);
     if (!TERMINAL_STATUSES.has(task.status)) {
+      const isIndeterminate = ["probing", "postprocessing"].includes(task.status)
+        || (task.status === "downloading" && !(task.progress > 0));
       const progress = document.createElement("progress");
-      progress.max = 100; progress.value = task.progress;
+      progress.className = isIndeterminate ? "download-progress is-indeterminate" : "download-progress";
+      progress.max = 100;
+      if (!isIndeterminate) progress.value = task.progress;
       progress.setAttribute("aria-label", title.textContent + " progress");
       content.appendChild(progress);
+
+      const statsParts = [];
+      if (task.status === "probing") {
+        statsParts.push("Checking media…");
+      } else if (task.status === "postprocessing") {
+        statsParts.push("Merging streams…");
+      } else {
+        const pct = task.progress > 0 && task.progress < 10
+          ? task.progress.toFixed(1)
+          : String(Math.round(task.progress || 0));
+        statsParts.push(`${pct}%`);
+      }
+      if (task.status === "downloading") {
+        const speedText = formatSpeed(task.speed);
+        if (speedText) statsParts.push(speedText);
+        const etaText = formatEta(task.eta);
+        if (etaText) statsParts.push("ETA " + etaText);
+      }
+      if (task.file_size) statsParts.push(formatBytes(task.file_size, 1));
+      if (statsParts.length) {
+        const stats = document.createElement("div");
+        stats.className = "card-progress-stats tabular";
+        stats.textContent = statsParts.join(" · ");
+        content.appendChild(stats);
+      }
     }
     const meta = document.createElement("div");
     meta.className = "card-meta";
@@ -553,8 +598,15 @@ document.addEventListener("DOMContentLoaded", () => {
       paused: "Paused",
       scheduled: "Scheduled",
       probing: "Checking media",
+      postprocessing: "Merging",
     }[task.status] || task.status;
     meta.appendChild(status);
+    if (task.status === "complete" && task.file_size) {
+      const sizeSpan = document.createElement("span");
+      sizeSpan.className = "meta-details tabular";
+      sizeSpan.textContent = formatBytes(task.file_size, 1);
+      meta.appendChild(sizeSpan);
+    }
     const headerRequired = task.error_code === "BROWSER_CONTEXT_REQUIRED";
     if (task.status === "waiting_for_auth" && headerRequired) status.textContent = "Fresh browser context needed";
     const sources = detectedCandidates.filter(candidate => candidate.url === task.url && candidate.id

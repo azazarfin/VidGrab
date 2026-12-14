@@ -1049,6 +1049,188 @@ pub async fn download_direct_http(
     })
 }
 
+#[derive(Debug)]
+struct YtDlpProgressTracker {
+    multi_stream: bool,
+    stream_index: usize,
+    completed_bytes: u64,
+    last_stream_bytes: u64,
+    last_title: String,
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_opt_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v as u64)
+}
+
+fn parse_opt_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+impl YtDlpProgressTracker {
+    fn new(multi_stream: bool) -> Self {
+        Self {
+            multi_stream,
+            stream_index: 0,
+            completed_bytes: 0,
+            last_stream_bytes: 0,
+            last_title: String::new(),
+        }
+    }
+
+    fn map_stream_pct(&self, raw_pct: f64) -> f64 {
+        let clamped = raw_pct.clamp(0.0, 100.0);
+        if self.multi_stream {
+            match self.stream_index {
+                0 => clamped * 0.88,
+                1 => 88.0 + clamped * 0.10,
+                _ => 98.0 + (clamped * 0.01).min(1.0),
+            }
+        } else {
+            clamped.min(99.0)
+        }
+    }
+
+    /// Parses a single stdout/stderr line from yt-dlp.
+    /// Returns `Some(ProgressUpdate)` if the line is a `VGPROG:` or `VGPOST:` telemetry line.
+    fn parse_line(&mut self, raw_line: &str) -> Option<ProgressUpdate> {
+        let cleaned = strip_ansi_escapes(raw_line);
+        let trimmed = cleaned.trim();
+        if let Some(rest) = trimmed.strip_prefix("VGPROG:") {
+            let parts: Vec<&str> = rest.splitn(8, '|').collect();
+            if parts.len() != 8 {
+                return None;
+            }
+            let status = parts[0].trim();
+            let downloaded = parse_opt_u64(parts[1]);
+            let total = parse_opt_u64(parts[2]).or_else(|| parse_opt_u64(parts[3]));
+            let speed = parse_opt_f64(parts[4]).unwrap_or(0.0);
+            let eta = parse_opt_f64(parts[5]);
+            let pct_from_str = parse_opt_f64(parts[6].trim().trim_end_matches('%'));
+            let raw_pct = match (downloaded, total) {
+                (Some(done), Some(tot)) if tot > 0 => ((done as f64 / tot as f64) * 100.0).clamp(0.0, 100.0),
+                _ => pct_from_str.unwrap_or(0.0).clamp(0.0, 100.0),
+            };
+            let title = parts[7].trim();
+            if !title.is_empty() && !title.eq_ignore_ascii_case("na") {
+                self.last_title = title.to_owned();
+            }
+            let title_opt = (!self.last_title.is_empty()).then(|| self.last_title.clone());
+
+            if status == "finished" {
+                let done_bytes = total.or(downloaded).unwrap_or(self.last_stream_bytes);
+                let progress = self.map_stream_pct(100.0);
+                self.completed_bytes = self.completed_bytes.saturating_add(done_bytes);
+                self.stream_index = self.stream_index.saturating_add(1);
+                self.last_stream_bytes = 0;
+                return Some(ProgressUpdate {
+                    status: "downloading",
+                    progress: progress.clamp(0.0, 99.5),
+                    speed: 0.0,
+                    eta: None,
+                    file_size: (self.completed_bytes > 0).then_some(self.completed_bytes),
+                    title: title_opt,
+                });
+            }
+
+            if let Some(d) = downloaded {
+                self.last_stream_bytes = d;
+            }
+            let progress = self.map_stream_pct(raw_pct);
+            let reported_total = total
+                .map(|t| self.completed_bytes.saturating_add(t))
+                .or_else(|| {
+                    let known = self.completed_bytes.saturating_add(self.last_stream_bytes);
+                    (known > 0).then_some(known)
+                });
+            return Some(ProgressUpdate {
+                status: "downloading",
+                progress: progress.clamp(0.0, 99.5),
+                speed,
+                eta,
+                file_size: reported_total,
+                title: title_opt,
+            });
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("VGPOST:") {
+            let parts: Vec<&str> = rest.splitn(3, '|').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let status = parts[0].trim();
+            let title = parts[2].trim();
+            if !title.is_empty() && !title.eq_ignore_ascii_case("na") {
+                self.last_title = title.to_owned();
+            }
+            if matches!(status, "started" | "processing") {
+                return Some(ProgressUpdate {
+                    status: "postprocessing",
+                    progress: 99.0,
+                    speed: 0.0,
+                    eta: None,
+                    file_size: (self.completed_bytes > 0).then_some(self.completed_bytes),
+                    title: (!self.last_title.is_empty()).then(|| self.last_title.clone()),
+                });
+            }
+        }
+        None
+    }
+}
+
+fn ytdlp_base_download_args() -> &'static [&'static str] {
+    &[
+        "--newline",
+        "--progress",
+        "--no-warnings",
+        "--color",
+        "no_color",
+        "--progress-delta",
+        "0.2",
+        "--progress-template",
+        "download:VGPROG:%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s|%(info.title)s",
+        "--progress-template",
+        "postprocess:VGPOST:%(progress.status)s|%(progress.postprocessor)s|%(info.title)s",
+        "--print",
+        "after_move:VGFILE:%(filepath)s",
+    ]
+}
+
 /// Optional yt-dlp sidecar execution for YouTube/1800+ extractor sites, forwarding Bearer/custom headers cleanly.
 #[allow(clippy::too_many_arguments)]
 async fn download_with_ytdlp(
@@ -1072,16 +1254,10 @@ async fn download_with_ytdlp(
     let out_template = output_dir.join(&settings.filename_template);
 
     let mut cmd = tokio::process::Command::new(ytdlp);
-    cmd.args([
-        "--newline",
-        "--no-warnings",
-        "--progress-template",
-        "VGPROG:%(progress._percent_str)s|%(progress.speed)s|%(progress.eta)s|%(progress.total_bytes)s|%(info.title)s",
-        "--print",
-        "after_move:VGFILE:%(filepath)s",
-        "-o",
-    ])
-    .arg(&out_template);
+    cmd.kill_on_drop(true);
+    cmd.args(ytdlp_base_download_args())
+        .arg("-o")
+        .arg(&out_template);
 
     if settings.transliterate_bangla_filenames {
         cmd.arg("--restrict-filenames");
@@ -1107,14 +1283,30 @@ async fn download_with_ytdlp(
         .spawn()
         .map_err(|e| DownloadError::permanent("COMPONENT_MISSING", e.to_string()))?;
 
+    let multi_stream = !audio_only && format_id.contains('+');
+    let tracker = Arc::new(std::sync::Mutex::new(YtDlpProgressTracker::new(multi_stream)));
+
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let stderr_tracker = Arc::clone(&tracker);
+    let stderr_progress_cb = Arc::clone(&progress_cb);
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
         while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-            buf.push_str(&line);
+            let trimmed = line.trim();
+            if trimmed.starts_with("VGPROG:") || trimmed.starts_with("VGPOST:") {
+                let maybe_update = stderr_tracker
+                    .lock()
+                    .ok()
+                    .and_then(|mut t| t.parse_line(trimmed));
+                if let Some(update) = maybe_update {
+                    stderr_progress_cb(update);
+                }
+            } else {
+                buf.push_str(&line);
+            }
             line.clear();
         }
         buf
@@ -1123,7 +1315,6 @@ async fn download_with_ytdlp(
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut final_file: Option<String> = None;
-    let mut last_title = String::new();
 
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -1140,30 +1331,18 @@ async fn download_with_ytdlp(
             Ok(Ok(0)) => break,
             Ok(Ok(_)) => {
                 let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("VGPROG:") {
-                    let parts: Vec<&str> = rest.splitn(5, '|').collect();
-                    if parts.len() == 5 {
-                        let pct = parts[0].trim().trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
-                        let speed = parts[1].trim().parse::<f64>().unwrap_or(0.0);
-                        let eta = parts[2].trim().parse::<f64>().ok();
-                        let total = parts[3].trim().parse::<u64>().ok();
-                        let title = parts[4].trim();
-                        if !title.is_empty() && title != "NA" {
-                            last_title = title.to_owned();
-                        }
-                        progress_cb(ProgressUpdate {
-                            status: "downloading",
-                            progress: pct.clamp(0.0, 99.5),
-                            speed: speed.max(0.0),
-                            eta,
-                            file_size: total,
-                            title: if last_title.is_empty() { None } else { Some(last_title.clone()) },
-                        });
-                    }
-                } else if let Some(path) = trimmed.strip_prefix("VGFILE:") {
+                if let Some(path) = trimmed.strip_prefix("VGFILE:") {
                     let p = path.trim();
                     if !p.is_empty() {
                         final_file = Some(p.to_owned());
+                    }
+                } else if trimmed.starts_with("VGPROG:") || trimmed.starts_with("VGPOST:") {
+                    let maybe_update = tracker
+                        .lock()
+                        .ok()
+                        .and_then(|mut t| t.parse_line(trimmed));
+                    if let Some(update) = maybe_update {
+                        progress_cb(update);
                     }
                 }
             }
@@ -1201,6 +1380,11 @@ async fn download_with_ytdlp(
     } else {
         None
     };
+    let last_title = tracker
+        .lock()
+        .ok()
+        .map(|t| t.last_title.clone())
+        .unwrap_or_default();
     let title = if !last_title.is_empty() {
         last_title
     } else {
@@ -1488,5 +1672,45 @@ mod tests {
         assert_eq!(pl_probe["entry_count"], 128);
         assert_eq!(pl_probe["entries_truncated"], true);
         assert!(pl_probe["entries"].as_array().unwrap().len() < 128);
+    }
+
+    #[test]
+    fn ytdlp_download_args_enable_progress_with_print_and_parse_multi_stream() {
+        // `--print` implies `--quiet` in yt-dlp, so `--progress` must always be passed alongside it.
+        let args = ytdlp_base_download_args();
+        assert!(args.contains(&"--progress"), "must pass --progress when --print is used");
+        assert!(args.contains(&"--newline"));
+        assert!(args.contains(&"--print"));
+
+        // Multi-stream (bestvideo+bestaudio) advances monotonically: video 0..88%, audio 88..98%, merge 99%.
+        let mut tracker = YtDlpProgressTracker::new(true);
+        let p1 = tracker
+            .parse_line("VGPROG:downloading|500000|1000000|NA|250000.0|2| 50.0%|Demo Video")
+            .expect("video progress");
+        assert_eq!(p1.status, "downloading");
+        assert!((p1.progress - 44.0).abs() < 0.1, "expected ~44%, got {}", p1.progress);
+        assert_eq!(p1.speed, 250000.0);
+        assert_eq!(p1.eta, Some(2.0));
+        assert_eq!(p1.file_size, Some(1000000));
+        assert_eq!(p1.title.as_deref(), Some("Demo Video"));
+
+        let p2 = tracker
+            .parse_line("VGPROG:finished|1000000|1000000|NA|250000.0|NA|100.0%|Demo Video")
+            .expect("video finished");
+        assert!((p2.progress - 88.0).abs() < 0.1);
+
+        // Second stream (audio) uses total_bytes_estimate when total_bytes is NA and never jumps backwards.
+        let p3 = tracker
+            .parse_line("VGPROG:downloading|50000|NA|100000|100000.0|0.5|\u{1b}[0;94m 50.0%\u{1b}[0m|Demo Video")
+            .expect("audio progress");
+        assert!((p3.progress - 93.0).abs() < 0.1, "expected ~93%, got {}", p3.progress);
+        assert_eq!(p3.file_size, Some(1100000));
+
+        // Postprocess line on stderr transitions job cleanly into postprocessing at 99%.
+        let p4 = tracker
+            .parse_line("VGPOST:started|Merger|Demo Video")
+            .expect("postprocess");
+        assert_eq!(p4.status, "postprocessing");
+        assert!((p4.progress - 99.0).abs() < 0.1);
     }
 }

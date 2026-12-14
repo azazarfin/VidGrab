@@ -89,6 +89,8 @@ export function App() {
   const removalDialog = useRef<HTMLDialogElement>(null);
   const confirmQuitDialog = useRef<HTMLDialogElement>(null);
   const hasActiveRef = useRef(false);
+  const nativeActiveRef = useRef(false);
+  const engineModeRef = useRef<string | undefined>(undefined);
   const tauriPushActiveRef = useRef(false);
   const refreshTriggerRef = useRef<(() => void) | null>(null);
 
@@ -149,10 +151,23 @@ export function App() {
           companionSession.sync(),
         ]);
         if (!disposed) {
-          if (native.status === 'fulfilled') setSnapshot(native.value);
-          else setSnapshot(current => ({ ...current, state: 'recovering' }));
+          if (native.status === 'fulfilled') {
+            setSnapshot(native.value);
+            nativeActiveRef.current = native.value.downloads_active === true;
+            engineModeRef.current = native.value.engine_mode;
+          } else {
+            setSnapshot(current => ({ ...current, state: 'recovering' }));
+          }
           if (versioned.status === 'fulfilled') setControl(versioned.value);
           else setControl(companionSession.state);
+          // Catch start/completion races between /spike/status and events.read immediately.
+          if (native.status === 'fulfilled' && versioned.status === 'fulfilled') {
+            const nativeBusy = native.value.downloads_active === true;
+            const snapshotBusy = (versioned.value.snapshot?.counts?.unfinished ?? 0) > 0;
+            if (nativeBusy !== snapshotBusy) {
+              queuedAgain = true;
+            }
+          }
           setConnectionError(
             versioned.status === 'rejected'
               ? explain(versioned.reason)
@@ -166,12 +181,14 @@ export function App() {
         if (!disposed) {
           if (queuedAgain) {
             queuedAgain = false;
-            timeout = setTimeout(refresh, 120);
+            timeout = setTimeout(refresh, 100);
           } else {
-            // Once a real Tauri push event has been observed, push events drive instant updates
-            // and this timer drops to a calm 5s reconciliation heartbeat. Before any push event
-            // arrives (or in standalone browser mock tests), keep a 750ms/2s polling cadence.
-            const interval = tauriPushActiveRef.current ? 5000 : (hasActiveRef.current ? 750 : 2000);
+            // Keep progress bars responsive (450ms) whenever any download is active;
+            // drop to a calm heartbeat (1.5s external / 3s embedded) while idle.
+            const activeNow = hasActiveRef.current || nativeActiveRef.current;
+            const interval = activeNow
+              ? 450
+              : (tauriPushActiveRef.current && engineModeRef.current === 'rust-embedded' ? 3000 : 1500);
             timeout = setTimeout(refresh, interval);
           }
         }
@@ -184,7 +201,7 @@ export function App() {
       clearTimeout(pushCoalesce);
       pushCoalesce = setTimeout(() => {
         if (!disposed) void refresh();
-      }, 90);
+      }, 40);
     };
 
     void refresh();
@@ -689,7 +706,7 @@ export function App() {
   }
   for (const job of activeJobs) {
     const existing = mergedJobsMap.get(job.id);
-    if (!existing || job.revision >= existing.revision) {
+    if (!existing || job.revision > existing.revision) {
       mergedJobsMap.set(job.id, job);
     }
   }
@@ -848,6 +865,7 @@ export function App() {
                 onLoadMore={loadMoreQueue}
                 onReveal={handleReveal}
                 onOpen={handleOpen}
+                onOpenHistory={() => { setActiveTab('history'); setAnnouncement(''); }}
               />
             </>
           )}
