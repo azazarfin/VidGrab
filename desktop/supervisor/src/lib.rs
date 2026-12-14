@@ -825,6 +825,11 @@ token = bootstrap["token"]
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    def server_bind(self):
+        # Skip HTTPServer's socket.getfqdn("127.0.0.1"), which can stall on macOS mDNS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
