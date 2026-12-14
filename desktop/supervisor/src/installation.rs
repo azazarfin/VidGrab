@@ -141,19 +141,21 @@ impl InstalledConfig {
 pub fn register(layout: &Layout, dirs: &UserDirs) -> io::Result<InstalledConfig> {
     let config = bridge_config(layout, dirs)?;
     let native = dirs.bridge_dir().join(native_name());
+    let pref = load_connection_preference(&dirs.connection_path())?;
     let manifests = manifests(dirs);
     #[cfg(windows)]
     crate::windows::registry::preflight(&manifests)?;
     for (path, firefox) in &manifests {
         check_destination(path)?;
-        if path.exists() && !owned_manifest(path, &native, *firefox)? {
+        if path.exists() && !is_vidgrab_owned_manifest(path, &native, *firefox)? {
             return Err(permission_denied("An existing browser host manifest belongs to another installation"));
         }
     }
     write_bridge(layout, dirs, &config)?;
     for (path, firefox) in manifests.clone() {
         private_directory(path.parent().unwrap())?;
-        atomic_write(&path, &json_bytes(&manifest(&native, firefox))?, 0o600)?;
+        let payload = manifest_with_origins(&native, firefox, &pref.custom_chrome_origins);
+        atomic_write(&path, &json_bytes(&payload)?, 0o600)?;
     }
     #[cfg(windows)]
     crate::windows::registry::publish(&manifests)?;
@@ -220,7 +222,7 @@ fn owned_registrations(dirs: &UserDirs) -> io::Result<Vec<PathBuf>> {
     let mut owned = Vec::new();
     for (path, firefox) in manifests(dirs) {
         check_destination(&path)?;
-        if path.exists() && owned_manifest(&path, &native, firefox)? { owned.push(path); }
+        if path.exists() && is_vidgrab_owned_manifest(&path, &native, firefox)? { owned.push(path); }
     }
     Ok(owned)
 }
@@ -349,9 +351,29 @@ fn binary_on_path(names: &[&str]) -> bool {
 
 #[cfg(target_os = "linux")]
 fn flatpak_installed(app_id: &str, dirs: &UserDirs) -> bool {
+    // Only trust actual Flatpak installation roots; ~/.var/app/<id> survives uninstall.
     Path::new("/var/lib/flatpak/app").join(app_id).is_dir()
         || dirs.data_home.join("flatpak/app").join(app_id).is_dir()
-        || dirs.home.join(".var/app").join(app_id).is_dir()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_known_binary_installed(paths: &[&str]) -> bool {
+    paths.iter().any(|path| Path::new(path).is_file())
+}
+
+fn has_real_browser_profile(spec: &BrowserSpec) -> bool {
+    // Never treat an empty config directory containing only NativeMessagingHosts/
+    // (created by downloaders/companions) as an installed browser.
+    if spec.firefox {
+        if spec.id == "firefox" {
+            spec.config_root.join("firefox/profiles.ini").is_file()
+                || spec.config_root.join("profiles.ini").is_file()
+        } else {
+            spec.config_root.join("profiles.ini").is_file()
+        }
+    } else {
+        spec.config_root.join("Local State").is_file()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -432,7 +454,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("google-chrome"),
             manifest_path: dirs.config_home.join("google-chrome/NativeMessagingHosts").join(&file),
             binaries: &["google-chrome", "google-chrome-stable"],
-            app_paths: &[],
+            app_paths: &["/opt/google/chrome/google-chrome", "/opt/google/chrome/chrome"],
         },
         BrowserSpec {
             id: "chrome_flatpak",
@@ -454,7 +476,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("BraveSoftware/Brave-Browser"),
             manifest_path: dirs.config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts").join(&file),
             binaries: &["brave-browser", "brave"],
-            app_paths: &[],
+            app_paths: &["/opt/brave.com/brave/brave-browser", "/snap/bin/brave"],
         },
         BrowserSpec {
             id: "brave_flatpak",
@@ -476,7 +498,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("microsoft-edge"),
             manifest_path: dirs.config_home.join("microsoft-edge/NativeMessagingHosts").join(&file),
             binaries: &["microsoft-edge", "microsoft-edge-stable"],
-            app_paths: &[],
+            app_paths: &["/opt/microsoft/msedge/msedge"],
         },
         BrowserSpec {
             id: "edge_flatpak",
@@ -498,7 +520,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("vivaldi"),
             manifest_path: dirs.config_home.join("vivaldi/NativeMessagingHosts").join(&file),
             binaries: &["vivaldi", "vivaldi-stable"],
-            app_paths: &[],
+            app_paths: &["/opt/vivaldi/vivaldi", "/snap/bin/vivaldi"],
         },
         BrowserSpec {
             id: "vivaldi_flatpak",
@@ -520,7 +542,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("chromium"),
             manifest_path: dirs.config_home.join("chromium/NativeMessagingHosts").join(&file),
             binaries: &["chromium", "chromium-browser"],
-            app_paths: &[],
+            app_paths: &["/snap/bin/chromium"],
         },
         BrowserSpec {
             id: "chromium_flatpak",
@@ -542,7 +564,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("opera"),
             manifest_path: dirs.config_home.join("opera/NativeMessagingHosts").join(&file),
             binaries: &["opera"],
-            app_paths: &[],
+            app_paths: &["/usr/lib/x86_64-linux-gnu/opera/opera", "/snap/bin/opera"],
         },
         BrowserSpec {
             id: "opera_flatpak",
@@ -564,7 +586,7 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             config_root: dirs.config_home.join("thorium"),
             manifest_path: dirs.config_home.join("thorium/NativeMessagingHosts").join(&file),
             binaries: &["thorium-browser", "thorium"],
-            app_paths: &[],
+            app_paths: &["/opt/chromium.org/thorium/thorium-browser"],
         },
         BrowserSpec {
             id: "ungoogled_chromium_flatpak",
@@ -585,8 +607,8 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
             flatpak_id: None,
             config_root: dirs.home.join(".mozilla"),
             manifest_path: dirs.home.join(".mozilla/native-messaging-hosts").join(&file),
-            binaries: &["firefox"],
-            app_paths: &[],
+            binaries: &["firefox", "firefox-esr"],
+            app_paths: &["/usr/lib64/firefox/firefox", "/usr/lib/firefox/firefox", "/snap/bin/firefox"],
         },
         BrowserSpec {
             id: "firefox_flatpak",
@@ -951,25 +973,26 @@ fn browser_specs(dirs: &UserDirs) -> Vec<BrowserSpec> {
 }
 
 fn spec_is_installed(spec: &BrowserSpec, dirs: &UserDirs) -> bool {
-    if spec.config_root.is_dir() || binary_on_path(spec.binaries) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
-    if let Some(app_id) = spec.flatpak_id {
-        if flatpak_installed(app_id, dirs) {
-            return true;
+    {
+        if let Some(app_id) = spec.flatpak_id {
+            return flatpak_installed(app_id, dirs);
         }
+        return binary_on_path(spec.binaries)
+            || linux_known_binary_installed(spec.app_paths)
+            || has_real_browser_profile(spec);
     }
     #[cfg(target_os = "macos")]
-    if !spec.app_paths.is_empty() && macos_app_installed(spec.app_paths, dirs) {
-        return true;
+    {
+        return (!spec.app_paths.is_empty() && macos_app_installed(spec.app_paths, dirs))
+            || has_real_browser_profile(spec);
     }
     #[cfg(windows)]
-    if !spec.app_paths.is_empty() && windows_exe_installed(spec.app_paths) {
-        return true;
+    {
+        let _ = dirs;
+        return (!spec.app_paths.is_empty() && windows_exe_installed(spec.app_paths))
+            || has_real_browser_profile(spec);
     }
-    let _ = dirs;
-    false
 }
 
 pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
@@ -993,7 +1016,7 @@ pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
             } else {
                 Vec::new()
             };
-            let extension_installed = extension_install::is_extension_installed(spec.id, dirs);
+            let extension_installed = installed && extension_install::is_extension_installed(spec.id, dirs);
             BrowserTargetStatus {
                 id: spec.id.to_owned(),
                 name: spec.name.to_owned(),
@@ -1011,6 +1034,65 @@ pub fn detect_browsers(dirs: &UserDirs) -> Vec<BrowserTargetStatus> {
     // Put installed browsers first so the user immediately sees every browser on their system.
     rows.sort_by(|a, b| b.installed.cmp(&a.installed));
     rows
+}
+
+/// Synchronize native host manifests and Flatpak sandbox bridges for all currently-installed
+/// browsers (including Flatpak Brave/Chrome/Vivaldi) while preserving user disconnect preference
+/// and never overwriting foreign manifests.
+pub fn sync_installed_browsers(
+    layout: &Layout,
+    dirs: &UserDirs,
+    extra_chrome_ids: &[String],
+) -> io::Result<()> {
+    check_bridge(dirs)?;
+    let mut pref = load_connection_preference(&dirs.connection_path())?;
+    if !pref.enabled {
+        return Ok(());
+    }
+    let mut pref_changed = false;
+    for raw in extra_chrome_ids {
+        if let Some(origin) = normalize_chrome_origin(raw) {
+            if origin != chrome_origin() && !pref.custom_chrome_origins.contains(&origin) {
+                pref.custom_chrome_origins.push(origin);
+                pref_changed = true;
+            }
+        }
+    }
+    let config = bridge_config(layout, dirs)?;
+    let native = dirs.bridge_dir().join(native_name());
+    write_bridge(layout, dirs, &config)?;
+    if pref_changed {
+        atomic_write(&dirs.connection_path(), &json_bytes(&pref)?, 0o600)?;
+    }
+
+    let specs = browser_specs(dirs);
+    let mut written_paths = std::collections::HashSet::new();
+    for spec in &specs {
+        if !spec_is_installed(spec, dirs) || !written_paths.insert(spec.manifest_path.clone()) {
+            continue;
+        }
+        if check_destination(&spec.manifest_path).is_err() {
+            continue;
+        }
+        if spec.manifest_path.exists()
+            && !is_vidgrab_owned_manifest(&spec.manifest_path, &native, spec.firefox).unwrap_or(false)
+        {
+            continue;
+        }
+        if private_directory(spec.manifest_path.parent().unwrap()).is_err() {
+            continue;
+        }
+        let payload = manifest_with_origins(&native, spec.firefox, &pref.custom_chrome_origins);
+        if let Ok(bytes) = json_bytes(&payload) {
+            let _ = atomic_write(&spec.manifest_path, &bytes, 0o600);
+        }
+        if spec.flatpak_id.is_some() && !spec.firefox {
+            let _ = extension_install::ensure_flatpak_bridge_access(spec.id, dirs);
+        }
+    }
+    #[cfg(windows)]
+    let _ = crate::windows::registry::publish(&manifests(dirs));
+    Ok(())
 }
 
 pub fn connect_selected(
@@ -1051,14 +1133,16 @@ pub fn connect_selected(
         }
         check_destination(&spec.manifest_path)?;
         if spec.manifest_path.exists()
-            && !owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &pref.custom_chrome_origins)?
-            && !owned_manifest(&spec.manifest_path, &native, spec.firefox)?
+            && !is_vidgrab_owned_manifest(&spec.manifest_path, &native, spec.firefox)?
         {
             return Err(permission_denied("An existing browser host manifest belongs to another installation"));
         }
         private_directory(spec.manifest_path.parent().unwrap())?;
         let payload = manifest_with_origins(&native, spec.firefox, &pref.custom_chrome_origins);
         atomic_write(&spec.manifest_path, &json_bytes(&payload)?, 0o600)?;
+        if spec.flatpak_id.is_some() && !spec.firefox {
+            let _ = extension_install::ensure_flatpak_bridge_access(spec.id, dirs);
+        }
     }
 
     #[cfg(windows)]
@@ -1122,7 +1206,7 @@ pub fn disconnect(dirs: &UserDirs) -> io::Result<usize> {
     let mut extra_owned = Vec::new();
     for spec in browser_specs(dirs) {
         if !owned.contains(&spec.manifest_path) && spec.manifest_path.exists() {
-            if owned_manifest_with_origins(&spec.manifest_path, &native, spec.firefox, &pref.custom_chrome_origins).unwrap_or(false) {
+            if is_vidgrab_owned_manifest(&spec.manifest_path, &native, spec.firefox).unwrap_or(false) {
                 extra_owned.push(spec.manifest_path);
             }
         }
@@ -1289,6 +1373,19 @@ fn manifest_with_origins(native: &Path, firefox: bool, extra_chrome_origins: &[S
 fn manifest(native: &Path, firefox: bool) -> Value {
     manifest_with_origins(native, firefox, &[])
 }
+fn is_vidgrab_owned_manifest(path: &Path, native: &Path, firefox: bool) -> io::Result<bool> {
+    let value: Value = match serde_json::from_slice(&fs::read(path)?) { Ok(value) => value, Err(_) => return Ok(false) };
+    let expected = manifest(native, firefox);
+    let base_ok = ["name", "path", "type"].iter().all(|key| value[*key] == expected[*key]);
+    if !base_ok { return Ok(false); }
+    if firefox {
+        Ok(value["allowed_extensions"] == expected["allowed_extensions"])
+    } else {
+        let Some(origins) = value["allowed_origins"].as_array() else { return Ok(false); };
+        Ok(origins.iter().any(|o| o.as_str() == Some(chrome_origin()))
+            && origins.iter().all(|o| o.as_str().and_then(normalize_chrome_origin).is_some()))
+    }
+}
 fn owned_manifest_with_origins(path: &Path, native: &Path, firefox: bool, extra_chrome_origins: &[String]) -> io::Result<bool> {
     let value: Value = match serde_json::from_slice(&fs::read(path)?) { Ok(value) => value, Err(_) => return Ok(false) };
     let expected = manifest_with_origins(native, firefox, extra_chrome_origins);
@@ -1298,9 +1395,10 @@ fn owned_manifest_with_origins(path: &Path, native: &Path, firefox: bool, extra_
         Ok(value["allowed_extensions"] == expected["allowed_extensions"])
     } else {
         Ok(value["allowed_origins"] == expected["allowed_origins"]
-            || value["allowed_origins"] == json!([chrome_origin()]))
+            || (extra_chrome_origins.is_empty() && value["allowed_origins"] == json!([chrome_origin()])))
     }
 }
+#[allow(dead_code)]
 fn owned_manifest(path: &Path, native: &Path, firefox: bool) -> io::Result<bool> {
     owned_manifest_with_origins(path, native, firefox, &[])
 }
@@ -1671,5 +1769,65 @@ mod tests {
             fs::write(dirs.connection_path(), bytes).unwrap();
             assert_eq!(prepare(&layout, &dirs).unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn empty_native_messaging_dirs_and_leftover_var_app_are_not_detected_as_installed() {
+        let fixture = Fixture::new();
+        let dirs = fixture.dirs();
+        // Create stub directories with ONLY NativeMessagingHosts (as other downloaders do).
+        for stub in [
+            dirs.config_home.join("microsoft-edge/NativeMessagingHosts"),
+            dirs.config_home.join("vivaldi/NativeMessagingHosts"),
+            dirs.config_home.join("opera/NativeMessagingHosts"),
+            dirs.config_home.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+            dirs.home.join(".waterfox/native-messaging-hosts"),
+            dirs.home.join(".var/app/com.opera.Opera/config/opera/NativeMessagingHosts"),
+        ] {
+            fs::create_dir_all(stub).unwrap();
+        }
+        let specs = browser_specs(&dirs);
+        for id in ["edge", "opera", "opera_flatpak", "waterfox"] {
+            let spec = specs.iter().find(|s| s.id == id).unwrap();
+            assert!(
+                !has_real_browser_profile(spec),
+                "{id} stub directory must not count as a real browser profile"
+            );
+            if spec.flatpak_id.is_some() {
+                assert!(
+                    !flatpak_installed(spec.flatpak_id.unwrap(), &dirs),
+                    "{id} leftover ~/.var/app must not count as installed Flatpak"
+                );
+            }
+        }
+        // Creating a real Local State / profiles.ini DOES count as a real profile.
+        fs::write(dirs.config_home.join("opera/Local State"), b"{}").unwrap();
+        fs::write(dirs.home.join(".waterfox/profiles.ini"), b"[General]\n").unwrap();
+        let opera = specs.iter().find(|s| s.id == "opera").unwrap();
+        let waterfox = specs.iter().find(|s| s.id == "waterfox").unwrap();
+        assert!(has_real_browser_profile(opera));
+        assert!(has_real_browser_profile(waterfox));
+    }
+
+    #[test]
+    fn prepare_preserves_custom_chrome_origins_across_restarts() {
+        let fixture = Fixture::new();
+        let dirs = fixture.dirs();
+        let layout = fixture.layout("deb");
+        let crx_id = "aihbgognnpaddbameihmjpobmmlflkid";
+        let crx_origin = format!("chrome-extension://{crx_id}/");
+        connect_selected(
+            &layout,
+            &dirs,
+            Some(&["chrome".to_owned(), "firefox".to_owned()]),
+            Some(&[crx_id.to_owned()]),
+        )
+        .unwrap();
+        // Simulates reopening VidGrab: prepare() -> register() MUST keep custom_chrome_origins!
+        prepare(&layout, &dirs).unwrap();
+        let chrome_val: Value = serde_json::from_slice(&fs::read(chrome(&dirs)).unwrap()).unwrap();
+        let origins = chrome_val["allowed_origins"].as_array().unwrap();
+        assert!(origins.iter().any(|v| v.as_str() == Some(CHROME_ORIGIN)));
+        assert!(origins.iter().any(|v| v.as_str() == Some(crx_origin.as_str())));
     }
 }

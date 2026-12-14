@@ -312,8 +312,14 @@ export function detectBrowsersNative(): Promise<{
   return invoke('detect_browsers');
 }
 
-export function revealExtensionFolderNative(family?: 'chromium' | 'firefox'): Promise<string> {
+export function revealExtensionFolderNative(family?: 'chromium' | 'firefox' | 'firefox_zip'): Promise<string> {
   return invoke<string>('reveal_extension_folder', family ? { family } : {});
+}
+
+export function pickAndInstallFirefoxXpiNative(browserIds?: string[]): Promise<ExtensionInstallResult | null> {
+  return invoke<ExtensionInstallResult | null>('pick_and_install_firefox_xpi', {
+    browserIds: browserIds ?? null,
+  });
 }
 
 export function installBrowserExtensionNative(options: {

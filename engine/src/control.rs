@@ -92,6 +92,42 @@ fn check_dir_writable(dir: &Path) -> bool {
     }
 }
 
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    let target = if dir.exists() {
+        dir
+    } else {
+        dir.ancestors().find(|p| p.exists())?
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
+            let frsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+            return Some((stat.f_bavail as u64).saturating_mul(frsize));
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 { Some(free_avail) } else { None }
+    }
+}
+
 fn auto_tools_allowed_for_url(url: &str) -> bool {
     if std::env::var_os("VIDGRAB_DISABLE_AUTO_TOOLS").is_some_and(|v| v == "1") {
         return false;
@@ -898,6 +934,7 @@ impl ControlCore {
                 };
                 let download_dir = PathBuf::from(&settings.download_dir);
                 let writable = check_dir_writable(&download_dir);
+                let disk_free = available_disk_bytes(&download_dir);
                 let counts = self.db.counts();
                 let recent_errors = self.db.recent_errors();
                 let refreshed_tools = self.refresh_tools();
@@ -909,7 +946,7 @@ impl ControlCore {
                         "media_mode": "ordinary",
                         "download_dir": settings.download_dir,
                         "download_dir_writable": writable,
-                        "disk_free_bytes": null,
+                        "disk_free_bytes": disk_free,
                         "component_versions": refreshed_tools.versions,
                         "component_checks": refreshed_tools.checks,
                         "counts": counts,

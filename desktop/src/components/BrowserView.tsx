@@ -9,6 +9,7 @@ import {
   connectSelectedBrowsersNative,
   detectBrowsersNative,
   installBrowserExtensionNative,
+  pickAndInstallFirefoxXpiNative,
   revealExtensionFolderNative,
   uninstallBrowserExtensionNative,
 } from '../protocol';
@@ -141,7 +142,11 @@ export function BrowserView({
   const visibleBrowsers = (installedBrowsers.length > 0 && !showUndetected)
     ? installedBrowsers
     : browsers;
-  const selectedInstalledIds = selectedIds.filter(id => installedBrowsers.some(b => b.id === id));
+  const hasSignedFirefox = Boolean(extensionAssets?.firefox_signed_xpi || extensionAssets?.firefox_amo_url);
+  const oneClickEligibleIds = selectedIds.filter(id => {
+    const target = installedBrowsers.find(b => b.id === id);
+    return Boolean(target && (target.family === 'chromium' || hasSignedFirefox));
+  });
 
   const registered = Boolean(
     browserConnection?.enabled
@@ -158,7 +163,6 @@ export function BrowserView({
   const customOrigins = browserConnection?.custom_chrome_origins || [];
   const hasFlatpakFirefox = browsers.some(b => b.id === 'firefox_flatpak' && b.installed);
   const handshakeLive = Boolean(lastBrowserHandshake);
-  const hasSignedFirefox = Boolean(extensionAssets?.firefox_signed_xpi || extensionAssets?.firefox_amo_url);
 
   function profileFor(browser: BrowserTargetStatus): string | undefined {
     const explicit = selectedProfiles[browser.id];
@@ -176,7 +180,7 @@ export function BrowserView({
     }
   }
 
-  async function handleOpenExtensionFolder(family?: 'chromium' | 'firefox') {
+  async function handleOpenExtensionFolder(family?: 'chromium' | 'firefox' | 'firefox_zip') {
     setWizardError('');
     setWizardMessage('');
     try {
@@ -195,6 +199,26 @@ export function BrowserView({
       );
     } catch (reason) {
       setWizardError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function handlePickSignedFirefoxXpi(browserIds: string[], labelKey = 'firefox-xpi') {
+    setInstallingTarget(labelKey);
+    setWorking(true);
+    setWizardError('');
+    setWizardMessage('');
+    try {
+      const result = await pickAndInstallFirefoxXpiNative(browserIds);
+      if (!result) return;
+      if (result.browser_connection) {
+        onUpdateBrowserConnection?.(result.browser_connection);
+      }
+      setWizardMessage(result.plan.message);
+    } catch (reason) {
+      setWizardError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setInstallingTarget(null);
+      setWorking(false);
     }
   }
 
@@ -344,95 +368,130 @@ export function BrowserView({
                       const checked = selectedIds.includes(item.id);
                       const hasProfiles = Boolean(item.profiles && item.profiles.length > 1);
                       const chosenProfile = profileFor(item);
+                      const isUnsignedFirefox = item.family === 'firefox' && !hasSignedFirefox;
                       return (
                         <div className={`browser-row ${item.installed ? 'is-installed' : ''}`} key={item.id} role="listitem">
-                          <label className="checkbox-label">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={busy || working}
-                              onChange={event => {
-                                const on = event.target.checked;
-                                setSelectedIds(prev => (on ? [...new Set([...prev, item.id])] : prev.filter(id => id !== item.id)));
-                              }}
-                            />
-                            <span className="browser-name">{item.name}</span>
-                          </label>
-                          <div className="browser-row-badges">
-                            {item.sandboxed && <span className="tag tag-muted">{item.sandboxed}</span>}
-                            <span className={`tag ${item.installed ? 'tag-success' : 'tag-muted'}`}>
-                              {item.installed ? 'Installed' : 'Not detected'}
-                            </span>
-                            <span className={`tag ${item.state === 'registered' ? 'tag-accent' : item.state === 'conflict' ? 'tag-error' : 'tag-muted'}`}>
-                              {BROWSER_STATES[item.state]}
-                            </span>
-                            {item.extension_installed && (
-                              <span className="tag tag-success">Extension active</span>
-                            )}
-                            {item.installed && hasProfiles && (
-                              <select
-                                className="profile-select"
-                                aria-label={`Profile for ${item.name}`}
-                                value={chosenProfile || ''}
-                                disabled={busy || working}
-                                onChange={event => {
-                                  const val = event.target.value;
-                                  setSelectedProfiles(prev => ({ ...prev, [item.id]: val }));
-                                }}
-                              >
-                                {item.profiles!.map(p => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.name}{p.name !== p.id ? ` (${p.id})` : ''}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                            {item.installed && (
-                              <>
-                                <button
-                                  className="primary compact"
-                                  type="button"
+                          <div className="browser-row-main">
+                            <div className="browser-row-title">
+                              <label className="checkbox-label">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
                                   disabled={busy || working}
-                                  data-install-browser={item.id}
-                                  onClick={() => void handleInstallExtension([item.id], { profileDir: chosenProfile })}
+                                  onChange={event => {
+                                    const on = event.target.checked;
+                                    setSelectedIds(prev => (on ? [...new Set([...prev, item.id])] : prev.filter(id => id !== item.id)));
+                                  }}
+                                />
+                                <span className="browser-name">{item.name}</span>
+                              </label>
+                              {item.sandboxed && <span className="tag tag-muted">Flatpak</span>}
+                            </div>
+                            <div className="browser-row-meta">
+                              {!item.installed && <span className="tag tag-muted">Not installed</span>}
+                              <span className={`tag ${item.state === 'registered' ? 'tag-accent' : item.state === 'conflict' ? 'tag-error' : 'tag-muted'}`}>
+                                {item.state === 'registered' ? 'Bridge ready' : BROWSER_STATES[item.state]}
+                              </span>
+                              {item.extension_installed && (
+                                <span className="tag tag-success">Extension active</span>
+                              )}
+                              {item.installed && isUnsignedFirefox && !item.extension_installed && (
+                                <span className="tag tag-warning">Needs signed .xpi</span>
+                              )}
+                            </div>
+                          </div>
+                          {item.installed && (
+                            <div className="browser-row-actions">
+                              {hasProfiles && (
+                                <select
+                                  className="profile-select"
+                                  aria-label={`Profile for ${item.name}`}
+                                  value={chosenProfile || ''}
+                                  disabled={busy || working}
+                                  onChange={event => {
+                                    const val = event.target.value;
+                                    setSelectedProfiles(prev => ({ ...prev, [item.id]: val }));
+                                  }}
                                 >
-                                  <IconDownload size={13} />
-                                  <span>
-                                    {installingTarget === item.id
-                                      ? 'Installing…'
-                                      : item.extension_installed
-                                      ? 'Reinstall'
-                                      : '1-Click Install'}
-                                  </span>
-                                </button>
-                                {item.extension_installed && (
+                                  {item.profiles!.map(p => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}{p.name !== p.id ? ` (${p.id})` : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {isUnsignedFirefox ? (
+                                <>
+                                  <button
+                                    className="primary compact"
+                                    type="button"
+                                    disabled={busy || working}
+                                    data-install-browser={item.id}
+                                    onClick={() => void handlePickSignedFirefoxXpi([item.id], `xpi:${item.id}`)}
+                                  >
+                                    <IconDownload size={13} />
+                                    <span>{installingTarget === `xpi:${item.id}` ? 'Installing…' : 'Install .xpi…'}</span>
+                                  </button>
                                   <button
                                     className="ghost compact"
                                     type="button"
                                     disabled={busy || working}
-                                    data-uninstall-browser={item.id}
-                                    onClick={() => void handleUninstallExtension([item.id])}
+                                    data-manual-browser={item.id}
+                                    onClick={() => void handleInstallExtension([item.id], {
+                                      manual: true,
+                                      labelKey: `manual:${item.id}`,
+                                    })}
                                   >
-                                    <IconTrash size={13} />
-                                    <span>Remove</span>
+                                    <span>{installingTarget === `manual:${item.id}` ? 'Opening…' : 'Temp load'}</span>
                                   </button>
-                                )}
-                                <button
-                                  className="ghost compact"
-                                  type="button"
-                                  disabled={busy || working}
-                                  data-manual-browser={item.id}
-                                  onClick={() => void handleInstallExtension([item.id], {
-                                    profileDir: chosenProfile,
-                                    manual: true,
-                                    labelKey: `manual:${item.id}`,
-                                  })}
-                                >
-                                  <span>Manual</span>
-                                </button>
-                              </>
-                            )}
-                          </div>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    className="primary compact"
+                                    type="button"
+                                    disabled={busy || working}
+                                    data-install-browser={item.id}
+                                    onClick={() => void handleInstallExtension([item.id], { profileDir: chosenProfile })}
+                                  >
+                                    <IconDownload size={13} />
+                                    <span>
+                                      {installingTarget === item.id
+                                        ? 'Installing…'
+                                        : item.extension_installed
+                                        ? 'Reinstall'
+                                        : '1-Click Install'}
+                                    </span>
+                                  </button>
+                                  {item.extension_installed && (
+                                    <button
+                                      className="ghost compact"
+                                      type="button"
+                                      disabled={busy || working}
+                                      data-uninstall-browser={item.id}
+                                      onClick={() => void handleUninstallExtension([item.id])}
+                                    >
+                                      <IconTrash size={13} />
+                                      <span>Remove</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    className="ghost compact"
+                                    type="button"
+                                    disabled={busy || working}
+                                    data-manual-browser={item.id}
+                                    onClick={() => void handleInstallExtension([item.id], {
+                                      profileDir: chosenProfile,
+                                      manual: true,
+                                      labelKey: `manual:${item.id}`,
+                                    })}
+                                  >
+                                    <span>Manual</span>
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -465,25 +524,25 @@ export function BrowserView({
               )}
 
               <div className="connection-actions">
-                {selectedInstalledIds.length > 0 && (
+                {oneClickEligibleIds.length > 0 && (
                   <button
                     className="primary"
                     type="button"
                     disabled={busy || working}
                     data-install-selected="true"
-                    onClick={() => void handleInstallExtension(selectedInstalledIds, { labelKey: 'batch' })}
+                    onClick={() => void handleInstallExtension(oneClickEligibleIds, { labelKey: 'batch' })}
                   >
                     <IconDownload size={15} />
                     <span>
                       {installingTarget === 'batch'
                         ? 'Installing in selected browsers…'
-                        : `1-Click Install in selected (${selectedInstalledIds.length})`}
+                        : `1-Click Install in selected (${oneClickEligibleIds.length})`}
                     </span>
                   </button>
                 )}
                 {!registered && (
                   <button
-                    className={selectedInstalledIds.length > 0 ? 'secondary' : 'primary'}
+                    className={oneClickEligibleIds.length > 0 ? 'secondary' : 'primary'}
                     type="button"
                     disabled={busy || working}
                     data-connection-action="connect"
@@ -655,37 +714,65 @@ export function BrowserView({
                 </ol>
               ) : (
                 <ol className="clean-steps">
-                  <li>Click <strong>Install in {chosenFirefox.name}</strong> — VidGrab registers the native bridge, opens <code>about:debugging#/runtime/this-firefox</code>, opens the bundled <code>firefox/</code> folder, and copies its path.</li>
-                  <li>Click <strong>Load Temporary Add-on…</strong> and select <code>manifest.json</code> inside that folder.</li>
+                  <li><strong>Permanent 1-Click:</strong> Release Firefox blocks unsigned add-ons. Sign the bundled <code>vidgrab-firefox-extension.zip</code> for free on <code>addons.mozilla.org</code> (Self-distributed / Unlisted), then click <strong>Install signed .xpi…</strong> below.</li>
+                  <li><strong>Quick session test:</strong> Click <strong>Load Temporary Add-on</strong> to open <code>about:debugging</code> and select <code>manifest.json</code> from the bundled <code>firefox/</code> folder.</li>
                 </ol>
               )}
               <div className="inline-actions">
+                {hasSignedFirefox ? (
+                  <button
+                    className="primary compact"
+                    type="button"
+                    disabled={busy || working}
+                    data-picker-install-firefox="true"
+                    onClick={() => void handleInstallExtension([chosenFirefox.id], { labelKey: 'picker:firefox' })}
+                  >
+                    <IconDownload size={14} />
+                    <span>
+                      {installingTarget === 'picker:firefox'
+                        ? 'Installing…'
+                        : `1-Click Install in ${chosenFirefox.name}`}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      className="primary compact"
+                      type="button"
+                      disabled={busy || working}
+                      data-picker-install-firefox="true"
+                      onClick={() => void handlePickSignedFirefoxXpi([chosenFirefox.id], 'picker:firefox-xpi')}
+                    >
+                      <IconDownload size={14} />
+                      <span>
+                        {installingTarget === 'picker:firefox-xpi' ? 'Installing…' : 'Install signed .xpi…'}
+                      </span>
+                    </button>
+                    <button
+                      className="secondary compact"
+                      type="button"
+                      disabled={busy || working}
+                      onClick={() => void handleInstallExtension([chosenFirefox.id], {
+                        manual: true,
+                        labelKey: 'picker:firefox',
+                      })}
+                    >
+                      <span>{installingTarget === 'picker:firefox' ? 'Opening…' : 'Load Temporary Add-on'}</span>
+                    </button>
+                  </>
+                )}
                 <button
-                  className="primary compact"
+                  className="ghost compact"
                   type="button"
                   disabled={busy || working}
-                  data-picker-install-firefox="true"
-                  onClick={() => void handleInstallExtension([chosenFirefox.id], { labelKey: 'picker:firefox' })}
-                >
-                  <IconDownload size={14} />
-                  <span>
-                    {installingTarget === 'picker:firefox'
-                      ? 'Opening…'
-                      : `${hasSignedFirefox ? '1-Click Install' : 'Install'} in ${chosenFirefox.name}`}
-                  </span>
-                </button>
-                <button
-                  className="secondary compact"
-                  type="button"
-                  disabled={busy || working}
-                  onClick={() => void handleOpenExtensionFolder('firefox')}
+                  onClick={() => void handleOpenExtensionFolder('firefox_zip')}
                 >
                   <IconFolder size={14} />
-                  <span>Open folder</span>
+                  <span>Open .zip folder</span>
                 </button>
                 <button className="ghost compact" type="button" onClick={() => void copyText(firefoxId, 'Firefox add-on ID')}>
                   <IconCopy size={14} />
-                  <span>Copy ID ({firefoxId})</span>
+                  <span>Copy ID</span>
                 </button>
               </div>
             </div>

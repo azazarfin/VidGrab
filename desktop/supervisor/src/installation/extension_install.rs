@@ -1031,9 +1031,15 @@ pub fn invoke_elevated_plan(
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
     let hex = format!("{:016x}", u64::from_ne_bytes(nonce));
-    let tmp = std::env::temp_dir();
-    let plan_path = tmp.join(format!("vidgrab-ext-plan-{hex}.json"));
-    let result_path = tmp.join(format!("vidgrab-ext-result-{hex}.json"));
+    // Place plan/result inside a user-owned temp directory so unprivileged cleanup can always
+    // remove root-written result.json without hitting /tmp sticky-bit permission errors.
+    let work_dir = std::env::temp_dir().join(format!("vidgrab-ext-{hex}"));
+    #[cfg(unix)]
+    DirBuilder::new().mode(0o700).create(&work_dir)?;
+    #[cfg(windows)]
+    fs::create_dir(&work_dir)?;
+    let plan_path = work_dir.join("plan.json");
+    let result_path = work_dir.join("result.json");
 
     let mut plan_with_result = plan.clone();
     plan_with_result.result_path = Some(result_path.clone());
@@ -1049,11 +1055,10 @@ pub fn invoke_elevated_plan(
     }
 
     let status = run_elevated_helper(helper_exe, &plan_path);
-    let _ = fs::remove_file(&plan_path);
     let report = fs::read(&result_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ElevatedApplyReport>(&bytes).ok());
-    let _ = fs::remove_file(&result_path);
+    let _ = fs::remove_dir_all(&work_dir);
 
     match status {
         Ok(code) if code == 0 => Ok(report.unwrap_or_default()),
@@ -1123,30 +1128,69 @@ fn run_elevated_helper(helper_exe: &Path, plan_path: &Path) -> io::Result<i32> {
     Ok(out.status.code().unwrap_or(1))
 }
 
-/// Grant a Flatpak Chromium browser user-level read/write access to VidGrab's native bridge
-/// directory so its NativeMessagingHosts manifest can run `vidgrab-native-host` and reach `control.sock`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlatpakBridgeStatus {
+    pub applied: bool,
+    pub changed: bool,
+}
+
+/// Grant a Flatpak browser user-level access to VidGrab's native bridge directory (so
+/// NativeMessagingHosts can run `vidgrab-native-host` and reach `control.sock`) plus read-only
+/// access to its policy directory when the Flatpak does not already mount `host-etc`.
 #[cfg(target_os = "linux")]
-pub fn ensure_flatpak_bridge_access(browser_id: &str, dirs: &UserDirs) -> bool {
+pub fn ensure_flatpak_bridge_access(browser_id: &str, dirs: &UserDirs) -> FlatpakBridgeStatus {
     let Some(app_id) = flatpak_app_id(browser_id) else {
-        return false;
+        return FlatpakBridgeStatus::default();
     };
+    let mut fs_entries: Vec<String> = Vec::new();
     if matches!(browser_id, "firefox_flatpak" | "zen_flatpak" | "librewolf_flatpak") {
-        return false;
+        fs_entries.push("/usr/share/vidgrab/extension:ro".to_owned());
+    } else {
+        let bridge_root = dirs.data_home.join("vidgrab-p02");
+        fs_entries.push(format!("{}:rw", bridge_root.to_string_lossy()));
+        // Brave & Chrome Flatpaks ship with host-etc; Vivaldi/Chromium/Edge/Opera Flatpaks may not.
+        if !matches!(browser_id, "chrome_flatpak" | "brave_flatpak") {
+            if let Some(policy_dir) = linux_policy_dir(browser_id).and_then(Path::parent) {
+                fs_entries.push(format!("{}:ro", policy_dir.to_string_lossy()));
+            }
+        }
     }
-    let bridge_root = dirs.data_home.join("vidgrab-p02");
-    let fs_arg = format!("--filesystem={}:rw", bridge_root.to_string_lossy());
-    Command::new("flatpak")
-        .args(["override", "--user", &fs_arg, app_id])
+    let existing = Command::new("flatpak")
+        .args(["override", "--user", "--show", app_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let missing: Vec<String> = fs_entries
+        .into_iter()
+        .filter(|entry| {
+            let bare = entry.trim_end_matches(":rw").trim_end_matches(":ro");
+            !existing.contains(entry) && !existing.contains(&format!("{bare};"))
+        })
+        .collect();
+    if missing.is_empty() {
+        return FlatpakBridgeStatus { applied: true, changed: false };
+    }
+    let mut cmd = Command::new("flatpak");
+    cmd.args(["override", "--user"]);
+    for entry in &missing {
+        cmd.arg(format!("--filesystem={entry}"));
+    }
+    cmd.arg(app_id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::null());
+    let ok = cmd.status().is_ok_and(|s| s.success());
+    FlatpakBridgeStatus { applied: ok, changed: ok }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn ensure_flatpak_bridge_access(_browser_id: &str, _dirs: &UserDirs) -> bool {
-    false
+pub fn ensure_flatpak_bridge_access(_browser_id: &str, _dirs: &UserDirs) -> FlatpakBridgeStatus {
+    FlatpakBridgeStatus::default()
 }
 
 #[cfg(unix)]
@@ -1583,6 +1627,113 @@ pub fn install_manual_guided(
     })
 }
 
+/// Validate a user-supplied Firefox `.xpi` file before elevated/sideload installation.
+/// Checks that it is a regular non-symlink ZIP containing `manifest.json` and detects whether
+/// Mozilla's signature (`META-INF/mozilla.rsa`) is present.
+pub fn validate_firefox_xpi(xpi_path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(xpi_path)?;
+    if meta.is_symlink() || !meta.is_file() {
+        return Err(permission_denied("Selected Firefox .xpi must be a regular file"));
+    }
+    if meta.len() < 30 || meta.len() > 32 * 1024 * 1024 {
+        return Err(invalid_data("Selected file is not a valid Firefox .xpi package"));
+    }
+    let bytes = fs::read(xpi_path)?;
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(invalid_data("Selected .xpi file must be a valid ZIP/XPI archive"));
+    }
+    // Scan local/central directory headers cheaply without pulling extra crate dependencies.
+    let has_manifest = bytes.windows(b"manifest.json".len()).any(|w| w == b"manifest.json");
+    if !has_manifest {
+        return Err(invalid_data("Selected .xpi archive does not contain manifest.json"));
+    }
+    let mozilla_signed = bytes
+        .windows(b"META-INF/mozilla.rsa".len())
+        .any(|w| w == b"META-INF/mozilla.rsa");
+    Ok(mozilla_signed)
+}
+
+/// Install a user-chosen Mozilla-signed `.xpi` permanently across Firefox browsers via elevated
+/// policy + per-user sideloading.
+pub fn install_signed_firefox_xpi(
+    xpi_path: &Path,
+    browser_ids: &[String],
+    helper_exe: &Path,
+    dirs: &UserDirs,
+) -> io::Result<ExtensionInstallPlan> {
+    let mozilla_signed = validate_firefox_xpi(xpi_path)?;
+    if !mozilla_signed {
+        return Err(invalid_data(
+            "This .xpi is not signed by Mozilla (missing META-INF/mozilla.rsa). Standard release Firefox blocks unsigned permanent add-ons — sign vidgrab-firefox-extension.zip for free on addons.mozilla.org (Unlisted / Self-distributed) first.",
+        ));
+    }
+    let ff_targets: Vec<String> = if browser_ids.is_empty() {
+        vec!["firefox".to_owned()]
+    } else {
+        browser_ids
+            .iter()
+            .filter(|id| browser_meta(id).is_some_and(|m| m.1 == "firefox"))
+            .cloned()
+            .collect()
+    };
+    if ff_targets.is_empty() {
+        return Err(invalid_data("Select at least one Firefox browser target"));
+    }
+    for id in &ff_targets {
+        let _ = ensure_flatpak_bridge_access(id, dirs);
+    }
+    let _ = sideload_firefox_xpi(xpi_path, dirs);
+    let placeholder_chrome = chrome_origin()
+        .trim_start_matches("chrome-extension://")
+        .trim_end_matches('/')
+        .to_owned();
+    let plan = ElevatedInstallPlan {
+        plan_version: 1,
+        action: "install".to_owned(),
+        browsers: ff_targets.clone(),
+        extension_id: placeholder_chrome,
+        extension_version: "1.0.0".to_owned(),
+        crx_source: None,
+        update_url: LOCAL_CRX_UPDATE_URL.to_owned(),
+        chrome_store_id: None,
+        edge_store_id: None,
+        firefox_id: firefox_id().to_owned(),
+        firefox_xpi_source: Some(xpi_path.to_path_buf()),
+        firefox_amo_url: None,
+        result_path: None,
+    };
+    let report = invoke_elevated_plan(helper_exe, &plan)?;
+    let applied_names: Vec<&str> = report
+        .applied_browsers
+        .iter()
+        .filter_map(|id| browser_meta(id).map(|m| m.0))
+        .collect();
+    let primary_id = &ff_targets[0];
+    let primary_name = browser_meta(primary_id).map(|m| m.0).unwrap_or("Mozilla Firefox");
+    let message = if applied_names.is_empty() {
+        format!("Sideloaded the signed add-on for {primary_name}. Restart {primary_name} to enable VidGrab.")
+    } else {
+        format!(
+            "Installed signed VidGrab add-on permanently for {}. Restart the browser — VidGrab will appear automatically.",
+            applied_names.join(", ")
+        )
+    };
+    Ok(ExtensionInstallPlan {
+        browser_id: primary_id.clone(),
+        browser_name: primary_name.to_owned(),
+        family: "firefox".to_owned(),
+        mode: "firefox_signed_xpi".to_owned(),
+        elevated: true,
+        registered_external: true,
+        browser_launched: false,
+        folder_path: Some(xpi_path.to_string_lossy().into_owned()),
+        extensions_url: "about:addons".to_owned(),
+        store_url: None,
+        applied_browsers: report.applied_browsers,
+        message,
+    })
+}
+
 /// Real 1-click elevated install across one or more selected browsers.
 /// Prompts for OS graphical sudo (`pkexec`) / Windows UAC (`RunAs`) / macOS Admin when
 /// writing system policies/external CRX3 descriptors.
@@ -1608,8 +1759,14 @@ pub fn install_elevated_for_browsers(
     start_crx_update_server(assets);
 
     // Ensure user-scoped Flatpak sandbox bridge access (no sudo needed).
+    let mut flatpak_restart_names: Vec<&str> = Vec::new();
     for id in browser_ids {
-        ensure_flatpak_bridge_access(id, dirs);
+        let fp = ensure_flatpak_bridge_access(id, dirs);
+        if fp.changed {
+            if let Some((name, _, _)) = browser_meta(id) {
+                flatpak_restart_names.push(name);
+            }
+        }
     }
 
     // Separate browsers that can be installed via elevated system policy/CRX vs fallback.
@@ -1620,7 +1777,7 @@ pub fn install_elevated_for_browsers(
     let has_signed_firefox = assets.firefox_signed_xpi.is_some() || assets.firefox_amo_url.is_some();
 
     // If user ONLY clicked a Firefox browser and we don't have a Mozilla-signed .xpi / AMO URL yet,
-    // don't needlessly ask for sudo — open Firefox directly into about:debugging with the bundled firefox/ folder!
+    // open Firefox directly into about:debugging with the bundled firefox/ folder and explain honestly.
     if !has_chromium_targets && !has_signed_firefox {
         return install_manual_guided(primary_id, profile_dir, dirs, Some(assets));
     }
@@ -1698,9 +1855,16 @@ pub fn install_elevated_for_browsers(
         #[cfg(not(windows))]
         let extra = "";
         format!(
-            "Installed VidGrab extension for {joined} across all profiles. Restart the browser (or click Reload policies) while VidGrab is open — the VidGrab icon will appear automatically.{extra}"
+            "Installed VidGrab extension for {joined} across all profiles. Fully quit and reopen the browser while VidGrab is open — the VidGrab icon will appear and connect automatically.{extra}"
         )
     };
+
+    if !flatpak_restart_names.is_empty() {
+        message.push_str(&format!(
+            " Updated Flatpak bridge permissions for {} — make sure to close all windows of it and reopen once.",
+            flatpak_restart_names.join(", ")
+        ));
+    }
 
     if !report.skipped_browsers.is_empty() {
         let skipped_names: Vec<&str> = report
@@ -1710,7 +1874,7 @@ pub fn install_elevated_for_browsers(
             .collect();
         if !skipped_names.is_empty() {
             message.push_str(&format!(
-                " Skipped {} (requires a Mozilla-signed .xpi or manual load).",
+                " {} requires a Mozilla-signed .xpi (use Install signed .xpi… or Load Temporary Add-on).",
                 skipped_names.join(", ")
             ));
         }
@@ -1936,6 +2100,24 @@ mod tests {
         assert!(profiles[0].is_last_used);
         assert_eq!(profiles[1].id, "Default");
         assert_eq!(profiles[1].name, "Your Chrome");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_signed_vs_unsigned_firefox_xpi_packages() {
+        let root = temp_root("xpi-check");
+        let not_zip = root.join("bad.xpi");
+        fs::write(&not_zip, b"not a zip file at all 12345678901234567890").unwrap();
+        assert!(validate_firefox_xpi(&not_zip).is_err());
+
+        let unsigned = root.join("unsigned.xpi");
+        fs::write(&unsigned, b"PK\x03\x04dummy-zip-with-manifest.json-only-bytes").unwrap();
+        assert_eq!(validate_firefox_xpi(&unsigned).unwrap(), false);
+
+        let signed = root.join("signed.xpi");
+        fs::write(&signed, b"PK\x03\x04dummy-zip-manifest.json-and-META-INF/mozilla.rsa-sig").unwrap();
+        assert_eq!(validate_firefox_xpi(&signed).unwrap(), true);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

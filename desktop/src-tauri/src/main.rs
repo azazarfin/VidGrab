@@ -261,6 +261,7 @@ fn linux_pick_folder(app: &tauri::AppHandle, initial: Option<PathBuf>) -> Result
 enum FilePickerKind {
     OpenUrlList,
     OpenLegacyJson,
+    OpenSignedXpi,
     SaveDiagnosticsJson,
 }
 
@@ -273,6 +274,7 @@ fn linux_pick_file(app: &tauri::AppHandle, kind: FilePickerKind, initial_name: O
             FilePickerKind::SaveDiagnosticsJson => ("Export diagnostics report", gtk::FileChooserAction::Save, "Save"),
             FilePickerKind::OpenLegacyJson => ("Import legacy config.json", gtk::FileChooserAction::Open, "Open"),
             FilePickerKind::OpenUrlList => ("Import URL list", gtk::FileChooserAction::Open, "Open"),
+            FilePickerKind::OpenSignedXpi => ("Select Mozilla-signed VidGrab .xpi", gtk::FileChooserAction::Open, "Install"),
         };
         let dialog = gtk::FileChooserNative::new(
             Some(title),
@@ -302,6 +304,12 @@ fn linux_pick_file(app: &tauri::AppHandle, kind: FilePickerKind, initial_name: O
                 let filter = gtk::FileFilter::new();
                 filter.set_name(Some("Text URL lists (*.txt)"));
                 filter.add_pattern("*.txt");
+                dialog.add_filter(filter);
+            }
+            FilePickerKind::OpenSignedXpi => {
+                let filter = gtk::FileFilter::new();
+                filter.set_name(Some("Signed Firefox add-on (*.xpi)"));
+                filter.add_pattern("*.xpi");
                 dialog.add_filter(filter);
             }
         }
@@ -428,15 +436,20 @@ fn windows_pick_file(kind: FilePickerKind, initial_name: Option<&str>) -> Result
         FilePickerKind::OpenUrlList => {
             "Text URL lists (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0".encode_utf16().collect()
         }
+        FilePickerKind::OpenSignedXpi => {
+            "Signed Firefox add-on (*.xpi)\0*.xpi\0All files (*.*)\0*.*\0\0".encode_utf16().collect()
+        }
     };
     let def_ext: Vec<u16> = match kind {
         FilePickerKind::SaveDiagnosticsJson | FilePickerKind::OpenLegacyJson => "json\0",
         FilePickerKind::OpenUrlList => "txt\0",
+        FilePickerKind::OpenSignedXpi => "xpi\0",
     }.encode_utf16().collect();
     let title: Vec<u16> = match kind {
         FilePickerKind::SaveDiagnosticsJson => "Export diagnostics report\0",
         FilePickerKind::OpenLegacyJson => "Import legacy config.json\0",
         FilePickerKind::OpenUrlList => "Import URL list\0",
+        FilePickerKind::OpenSignedXpi => "Select Mozilla-signed VidGrab .xpi\0",
     }.encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -499,6 +512,9 @@ fn macos_pick_file(kind: FilePickerKind, initial_name: Option<&str>) -> Result<O
         }
         FilePickerKind::OpenUrlList => {
             "try\nset chosen to choose file with prompt \"Import URL list\" of type {\"txt\", \"public.plain-text\"}\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try".to_owned()
+        }
+        FilePickerKind::OpenSignedXpi => {
+            "try\nset chosen to choose file with prompt \"Select Mozilla-signed VidGrab .xpi\" of type {\"xpi\"}\nPOSIX path of chosen\non error number -128\nreturn \"\"\nend try".to_owned()
         }
     };
     let output = std::process::Command::new("osascript")
@@ -1146,13 +1162,40 @@ async fn remove_application(app: tauri::AppHandle, state: State<'_, DesktopState
     Ok(result)
 }
 
+fn auto_bundled_chrome_ids(assets: Option<&installation::extension_install::ExtensionAssets>) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(a) = assets {
+        for id in [
+            a.crx_extension_id.as_deref(),
+            a.chrome_store_id.as_deref(),
+            a.edge_store_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !ids.iter().any(|existing: &String| existing == id) {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids
+}
+
 #[tauri::command]
 async fn set_browser_connection(enabled: bool, state: State<'_, DesktopState>) -> Result<Value, String> {
     let registration = state.registration.clone().ok_or("Browser connection controls require a packaged launch")?;
+    let app = state.config.app.clone();
+    let engine = state.config.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let selected = registration.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
-        if enabled { installation::connect(&selected.0, &selected.1).map_err(|error| error.to_string())?; }
-        else { installation::disconnect(&selected.1).map_err(|error| error.to_string())?; }
+        if enabled {
+            installation::connect(&selected.0, &selected.1).map_err(|error| error.to_string())?;
+            let assets = installation::extension_install::locate_assets(&app, &engine);
+            let bundled_ids = auto_bundled_chrome_ids(assets.as_ref());
+            let _ = installation::sync_installed_browsers(&selected.0, &selected.1, &bundled_ids);
+        } else {
+            installation::disconnect(&selected.1).map_err(|error| error.to_string())?;
+        }
         installation::connection_status(&selected.0, &selected.1).map(|status| json!(status)).map_err(|error| error.to_string())
     }).await.map_err(|_| "The browser connection change failed".to_owned())?
 }
@@ -1202,8 +1245,18 @@ fn open_path_in_file_manager(resolved: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let uri = gio::File::for_path(resolved).uri();
-        gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-            .map_err(|error| error.to_string())?;
+        if gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>).is_err() {
+            let ok = std::process::Command::new("xdg-open")
+                .arg(resolved)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok();
+            if !ok {
+                return Err("Could not open the extension folder".to_owned());
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1308,21 +1361,7 @@ async fn install_browser_extension(
         let mut bridge_error: Option<String> = None;
 
         // Collect all Chromium extension IDs that should be allowed by NativeMessagingHosts automatically.
-        let mut auto_chrome_ids: Vec<String> = Vec::new();
-        if let Some(a) = assets.as_ref() {
-            for id in [
-                a.crx_extension_id.as_deref(),
-                a.chrome_store_id.as_deref(),
-                a.edge_store_id.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !auto_chrome_ids.iter().any(|existing| existing == id) {
-                    auto_chrome_ids.push(id.to_owned());
-                }
-            }
-        }
+        let auto_chrome_ids = auto_bundled_chrome_ids(assets.as_ref());
 
         let (dirs, helper_exe) = if let Some(reg) = registration.as_ref() {
             let selected = reg.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
@@ -1338,8 +1377,24 @@ async fn install_browser_extension(
                 }
             }
 
-            #[allow(unused_mut)]
             let mut connect_ids = target_ids.clone();
+            // Also register any installed Flatpak/native twin sharing the same policy dir so
+            // native messaging works seamlessly for both variants (e.g. Brave Flatpak + Chrome Flatpak).
+            if let Some(curr) = current.as_ref() {
+                for browser in &curr.browsers {
+                    if !browser.installed {
+                        continue;
+                    }
+                    let base = browser.id.strip_suffix("_flatpak").unwrap_or(&browser.id);
+                    let matches_target = target_ids.iter().any(|t| {
+                        let tbase = t.strip_suffix("_flatpak").unwrap_or(t);
+                        tbase == base
+                    });
+                    if matches_target && !connect_ids.contains(&browser.id) {
+                        connect_ids.push(browser.id.clone());
+                    }
+                }
+            }
             #[cfg(windows)]
             {
                 for core in ["chrome", "firefox"] {
@@ -1462,6 +1517,76 @@ async fn uninstall_browser_extension(
 }
 
 #[tauri::command]
+async fn pick_and_install_firefox_xpi(
+    browser_ids: Option<Vec<String>>,
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<Value>, String> {
+    #[cfg(target_os = "linux")]
+    let picked = linux_pick_file(&app, FilePickerKind::OpenSignedXpi, None)?;
+    #[cfg(target_os = "macos")]
+    let picked = {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(|| macos_pick_file(FilePickerKind::OpenSignedXpi, None))
+            .await
+            .map_err(|_| "File picker failed".to_owned())??
+    };
+    #[cfg(windows)]
+    let picked = {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(|| windows_pick_file(FilePickerKind::OpenSignedXpi, None))
+            .await
+            .map_err(|_| "File picker failed".to_owned())??
+    };
+    let Some(xpi_path) = picked else {
+        return Ok(None);
+    };
+
+    let targets = browser_ids
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| vec!["firefox".to_owned()]);
+    let app_path = state.config.app.clone();
+    let registration = state.registration.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dirs, helper_exe) = if let Some(reg) = registration.as_ref() {
+            let selected = reg.lock().map_err(|_| "Browser connection settings are unavailable".to_owned())?;
+            let _ = installation::connect_selected(&selected.0, &selected.1, Some(&targets), None);
+            let helper = resolve_elevated_helper(&app_path, &selected.1, Some(&selected))?;
+            (selected.1.clone(), helper)
+        } else {
+            let dirs = UserDirs::from_env().map_err(|error| error.to_string())?;
+            let helper = resolve_elevated_helper(&app_path, &dirs, None)?;
+            (dirs, helper)
+        };
+        let plan = installation::extension_install::install_signed_firefox_xpi(
+            &xpi_path,
+            &targets,
+            &helper_exe,
+            &dirs,
+        )
+        .map_err(|error| error.to_string())?;
+
+        let mut updated_connection: Option<Value> = None;
+        if let Some(reg) = registration.as_ref() {
+            if let Ok(selected) = reg.lock() {
+                if let Ok(fresh) = installation::connection_status(&selected.0, &selected.1) {
+                    updated_connection = Some(json!(fresh));
+                }
+            }
+        }
+        Ok(Some(json!({
+            "plan": plan,
+            "folder_opened": false,
+            "browser_connection": updated_connection,
+            "bridge_error": Value::Null,
+        })))
+    })
+    .await
+    .map_err(|_| "Signed Firefox .xpi installation failed".to_owned())?
+}
+
+#[tauri::command]
 async fn open_browser_profile(
     browser_id: String,
     profile_dir: Option<String>,
@@ -1486,10 +1611,10 @@ async fn reveal_extension_folder(
 ) -> Result<String, String> {
     let assets = installation::extension_install::locate_assets(&state.config.app, &state.config.engine)
         .ok_or_else(|| "Extension folder could not be located on disk; download the packaged extension archive from Releases.".to_owned())?;
-    let resolved = if family.as_deref() == Some("firefox") {
-        assets.firefox_dir.unwrap_or(assets.root)
-    } else {
-        assets.chromium_dir
+    let resolved = match family.as_deref() {
+        Some("firefox") => assets.firefox_dir.unwrap_or(assets.root),
+        Some("firefox_zip") | Some("root") => assets.root,
+        _ => assets.chromium_dir,
     };
     open_path_in_file_manager(&resolved)?;
     Ok(resolved.to_string_lossy().into_owned())
@@ -1629,6 +1754,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             extension_install_info,
             install_browser_extension,
             uninstall_browser_extension,
+            pick_and_install_firefox_xpi,
             open_browser_profile,
             reveal_extension_folder,
             install_appimage,
@@ -1682,6 +1808,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(assets) = installation::extension_install::locate_assets(&config.app, &config.engine) {
                 installation::extension_install::start_crx_update_server(&assets);
+                if let Some(reg) = registration.as_ref() {
+                    let reg_sync = reg.clone();
+                    let bundled_ids = auto_bundled_chrome_ids(Some(&assets));
+                    std::thread::spawn(move || {
+                        if let Ok(selected) = reg_sync.lock() {
+                            let _ = installation::sync_installed_browsers(&selected.0, &selected.1, &bundled_ids);
+                        }
+                    });
+                }
             }
             app.manage(DesktopState { config, stop, tray_available, registration, shutdown, maintenance, preferences });
             let handle = app.handle().clone();

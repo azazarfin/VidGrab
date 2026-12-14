@@ -28,3 +28,7 @@ aes = "0.8"
 cbc = "0.1"
 flate2 = "1"
 crc32fast = "1"
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

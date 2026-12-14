@@ -4124,6 +4124,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
+ "libc",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -4132,6 +4133,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
