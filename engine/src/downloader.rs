@@ -1052,6 +1052,7 @@ pub async fn download_direct_http(
 #[derive(Debug)]
 struct YtDlpProgressTracker {
     multi_stream: bool,
+    pinned_title: Option<String>,
     stream_index: usize,
     completed_bytes: u64,
     last_stream_bytes: u64,
@@ -1103,14 +1104,22 @@ fn parse_opt_f64(raw: &str) -> Option<f64> {
 }
 
 impl YtDlpProgressTracker {
-    fn new(multi_stream: bool) -> Self {
+    fn new(multi_stream: bool, pinned_title: Option<String>) -> Self {
         Self {
             multi_stream,
+            pinned_title: pinned_title.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
             stream_index: 0,
             completed_bytes: 0,
             last_stream_bytes: 0,
             last_title: String::new(),
         }
+    }
+
+    fn effective_title(&self) -> Option<String> {
+        if let Some(ref pinned) = self.pinned_title {
+            return Some(pinned.clone());
+        }
+        (!self.last_title.is_empty()).then(|| self.last_title.clone())
     }
 
     fn map_stream_pct(&self, raw_pct: f64) -> f64 {
@@ -1150,7 +1159,7 @@ impl YtDlpProgressTracker {
             if !title.is_empty() && !title.eq_ignore_ascii_case("na") {
                 self.last_title = title.to_owned();
             }
-            let title_opt = (!self.last_title.is_empty()).then(|| self.last_title.clone());
+            let title_opt = self.effective_title();
 
             if status == "finished" {
                 let done_bytes = total.or(downloaded).unwrap_or(self.last_stream_bytes);
@@ -1205,7 +1214,7 @@ impl YtDlpProgressTracker {
                     speed: 0.0,
                     eta: None,
                     file_size: (self.completed_bytes > 0).then_some(self.completed_bytes),
-                    title: (!self.last_title.is_empty()).then(|| self.last_title.clone()),
+                    title: self.effective_title(),
                 });
             }
         }
@@ -1310,7 +1319,14 @@ async fn download_with_ytdlp(
         .map_err(|e| DownloadError::permanent("COMPONENT_MISSING", e.to_string()))?;
 
     let multi_stream = !audio_only && format_id.contains('+');
-    let tracker = Arc::new(std::sync::Mutex::new(YtDlpProgressTracker::new(multi_stream)));
+    let pinned_title = preferred_title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let tracker = Arc::new(std::sync::Mutex::new(YtDlpProgressTracker::new(
+        multi_stream,
+        pinned_title,
+    )));
 
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -1764,7 +1780,7 @@ mod tests {
         assert!(!args.contains(&"--restrict-filenames"), "must never pass --restrict-filenames (destroys Bangla titles)");
 
         // Multi-stream (bestvideo+bestaudio) advances monotonically: video 0..88%, audio 88..98%, merge 99%.
-        let mut tracker = YtDlpProgressTracker::new(true);
+        let mut tracker = YtDlpProgressTracker::new(true, None);
         let p1 = tracker
             .parse_line("VGPROG:downloading|500000|1000000|NA|250000.0|2| 50.0%|Demo Video")
             .expect("video progress");
@@ -1793,5 +1809,16 @@ mod tests {
             .expect("postprocess");
         assert_eq!(p4.status, "postprocessing");
         assert!((p4.progress - 99.0).abs() < 0.1);
+
+        // User-supplied custom title stays pinned even when yt-dlp emits a generic title like "master".
+        let mut pinned_tracker = YtDlpProgressTracker::new(false, Some("EEE 301 - Lecture 02".to_owned()));
+        let p5 = pinned_tracker
+            .parse_line("VGPROG:downloading|1000|2000|NA|500.0|2| 50.0%|master")
+            .expect("pinned progress");
+        assert_eq!(p5.title.as_deref(), Some("EEE 301 - Lecture 02"));
+        let p6 = pinned_tracker
+            .parse_line("VGPOST:started|Merger|master")
+            .expect("pinned postprocess");
+        assert_eq!(p6.title.as_deref(), Some("EEE 301 - Lecture 02"));
     }
 }

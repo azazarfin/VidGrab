@@ -83,6 +83,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const playlistEntriesList = document.getElementById("playlist-entries-list");
   const playlistFormatSelect = document.getElementById("playlist-format-select");
   const customTitleInput = document.getElementById("custom-title-input");
+  const optionCustomNaming = document.getElementById("option-custom-naming");
+  const customNamingHelper = document.getElementById("custom-naming-helper");
+  const customNamingHint = document.getElementById("custom-naming-hint");
+  const loadLastTitleBtn = document.getElementById("load-last-title-btn");
+  const resetCapturedTitleBtn = document.getElementById("reset-captured-title-btn");
 
   const modalDownloadDirInput = document.getElementById("modal-download-dir-input");
   const modalOutputTemplateInput = document.getElementById("modal-output-template-input");
@@ -127,6 +132,184 @@ document.addEventListener("DOMContentLoaded", () => {
   let probeDeadlineTimer = null;
   let expiredProbeRefreshed = false;
   let needsQualityChoice = false;
+
+  const CUSTOM_NAMING_ENABLED_KEY = "customNamingEnabled";
+  const LAST_CUSTOM_TITLE_KEY = "lastCustomTitle";
+  let customNamingEnabled = false;
+  let lastCustomTitle = "";
+  let capturedProbedTitle = "";
+  let customTitleEdited = false;
+  let revertedToCaptured = false;
+
+  function focusTitleInput(selectAll = false) {
+    if (!customTitleInput || !formatModal.open) return;
+    customTitleInput.focus();
+    const len = customTitleInput.value.length;
+    try {
+      customTitleInput.setSelectionRange(selectAll ? 0 : len, len);
+    } catch {}
+  }
+
+  function updateCustomNamingUI() {
+    if (!optionCustomNaming || !customNamingHelper || !customNamingHint) return;
+    const checked = optionCustomNaming.checked;
+    const current = (customTitleInput?.value || "").trim();
+    const captured = capturedProbedTitle.trim();
+    const saved = lastCustomTitle.trim();
+
+    optionCustomNaming.parentElement?.setAttribute(
+      "title",
+      saved
+        ? `Keep and edit your previous custom name ("${saved}")`
+        : "Keep the last custom name you set so you can edit it for the next video"
+    );
+
+    if (!checked) {
+      customNamingHelper.hidden = true;
+      if (loadLastTitleBtn) loadLastTitleBtn.hidden = true;
+      if (resetCapturedTitleBtn) resetCapturedTitleBtn.hidden = true;
+      return;
+    }
+
+    const canLoadLast = Boolean(saved && current !== saved);
+    const canResetCaptured = Boolean(captured && current !== captured);
+    if (loadLastTitleBtn) loadLastTitleBtn.hidden = !canLoadLast;
+    if (resetCapturedTitleBtn) resetCapturedTitleBtn.hidden = !canResetCaptured;
+
+    if (saved) {
+      if (current === saved) {
+        customNamingHint.textContent = captured && captured !== saved
+          ? `Previous custom name · Captured: ${captured}`
+          : "Reusing your previous custom name — edit for this video.";
+      } else if (revertedToCaptured && captured) {
+        customNamingHint.textContent = `Using captured name · Last custom kept: ${saved}`;
+      } else {
+        customNamingHint.textContent = captured && captured !== current
+          ? `New custom name · Captured: ${captured}`
+          : "Will remember this custom name for your next download.";
+      }
+    } else {
+      customNamingHint.textContent = "Type a custom name — it will be pre-filled for your next video.";
+    }
+    customNamingHint.title = customNamingHint.textContent;
+    customNamingHelper.hidden = false;
+  }
+
+  function applyLoadedCustomNaming() {
+    if (optionCustomNaming) optionCustomNaming.checked = customNamingEnabled;
+    if (formatModal.open && !currentProbedData?.is_playlist && !customTitleEdited && !revertedToCaptured) {
+      if (customNamingEnabled && lastCustomTitle) {
+        customTitleInput.value = lastCustomTitle;
+      }
+    }
+    updateCustomNamingUI();
+  }
+
+  function loadCustomNamingState() {
+    if (typeof chrome !== "undefined" && chrome.storage?.local?.get) {
+      return new Promise(resolve => {
+        chrome.storage.local.get([CUSTOM_NAMING_ENABLED_KEY, LAST_CUSTOM_TITLE_KEY], result => {
+          customNamingEnabled = result?.[CUSTOM_NAMING_ENABLED_KEY] === true;
+          lastCustomTitle = typeof result?.[LAST_CUSTOM_TITLE_KEY] === "string"
+            ? result[LAST_CUSTOM_TITLE_KEY].trim()
+            : "";
+          applyLoadedCustomNaming();
+          resolve();
+        });
+      });
+    }
+    try {
+      customNamingEnabled = window.localStorage?.getItem(CUSTOM_NAMING_ENABLED_KEY) === "true";
+      lastCustomTitle = (window.localStorage?.getItem(LAST_CUSTOM_TITLE_KEY) || "").trim();
+    } catch {}
+    applyLoadedCustomNaming();
+    return Promise.resolve();
+  }
+
+  function persistCustomNamingState(patch) {
+    if (typeof patch[CUSTOM_NAMING_ENABLED_KEY] === "boolean") {
+      customNamingEnabled = patch[CUSTOM_NAMING_ENABLED_KEY];
+    }
+    if (typeof patch[LAST_CUSTOM_TITLE_KEY] === "string") {
+      lastCustomTitle = patch[LAST_CUSTOM_TITLE_KEY].trim();
+    }
+    if (typeof chrome !== "undefined" && chrome.storage?.local?.set) {
+      return new Promise(resolve => chrome.storage.local.set(patch, () => resolve()));
+    }
+    try {
+      if (typeof patch[CUSTOM_NAMING_ENABLED_KEY] === "boolean") {
+        window.localStorage?.setItem(CUSTOM_NAMING_ENABLED_KEY, String(customNamingEnabled));
+      }
+      if (typeof patch[LAST_CUSTOM_TITLE_KEY] === "string") {
+        window.localStorage?.setItem(LAST_CUSTOM_TITLE_KEY, lastCustomTitle);
+      }
+    } catch {}
+    return Promise.resolve();
+  }
+
+  const customNamingReady = loadCustomNamingState();
+
+  if (customTitleInput) {
+    customTitleInput.addEventListener("input", () => {
+      customTitleEdited = true;
+      revertedToCaptured = false;
+      updateCustomNamingUI();
+    });
+    customTitleInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !modalStartBtn.disabled && !actionBusy && !currentProbedData?.is_playlist) {
+        event.preventDefault();
+        modalStartBtn.click();
+      }
+    });
+  }
+
+  if (optionCustomNaming) {
+    optionCustomNaming.addEventListener("change", () => {
+      const enabled = optionCustomNaming.checked;
+      void persistCustomNamingState({ [CUSTOM_NAMING_ENABLED_KEY]: enabled });
+      const current = (customTitleInput?.value || "").trim();
+      const captured = capturedProbedTitle.trim();
+      if (enabled) {
+        revertedToCaptured = false;
+        if (lastCustomTitle && (!customTitleEdited || !current || current === captured)) {
+          customTitleInput.value = lastCustomTitle;
+          customTitleEdited = false;
+          focusTitleInput(false);
+        } else if (!lastCustomTitle) {
+          focusTitleInput(true);
+        } else {
+          focusTitleInput(false);
+        }
+      } else if (captured && (!customTitleEdited || current === lastCustomTitle)) {
+        customTitleInput.value = capturedProbedTitle;
+        customTitleEdited = false;
+        revertedToCaptured = false;
+      }
+      updateCustomNamingUI();
+    });
+  }
+
+  if (loadLastTitleBtn) {
+    loadLastTitleBtn.addEventListener("click", () => {
+      if (!lastCustomTitle || !customTitleInput) return;
+      customTitleInput.value = lastCustomTitle;
+      customTitleEdited = false;
+      revertedToCaptured = false;
+      focusTitleInput(false);
+      updateCustomNamingUI();
+    });
+  }
+
+  if (resetCapturedTitleBtn) {
+    resetCapturedTitleBtn.addEventListener("click", () => {
+      if (!capturedProbedTitle || !customTitleInput) return;
+      customTitleInput.value = capturedProbedTitle;
+      customTitleEdited = false;
+      revertedToCaptured = true;
+      focusTitleInput(false);
+      updateCustomNamingUI();
+    });
+  }
 
   const TERMINAL_STATUSES = new Set(["complete", "failed", "cancelled"]);
   const PAUSABLE_STATUSES = new Set(["queued", "scheduled", "retry_wait", "downloading", "probing"]);
@@ -360,7 +543,8 @@ document.addEventListener("DOMContentLoaded", () => {
     modalAuthReprobeBtn.addEventListener("click", () => {
       if (!currentProbedUrl) return;
       modalAuthDirty = true;
-      void triggerProbe(currentProbedUrl, true, currentCandidate, null, { preserveAuth: true });
+      const draftTitle = customTitleEdited ? customTitleInput?.value ?? null : null;
+      void triggerProbe(currentProbedUrl, true, currentCandidate, null, { preserveAuth: true, draftTitle });
     });
   }
 
@@ -796,7 +980,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function modalSelection() {
     return { format: currentProbedData?.formats?.find(format => format.format_id === formatSelect.value),
-      title: customTitleInput.value, audio_only: optionAudioOnly.checked, audio_format: audioFormatSelect.value,
+      title: customTitleInput.value, custom_naming: Boolean(optionCustomNaming?.checked),
+      title_edited: customTitleEdited, reverted_to_captured: revertedToCaptured,
+      audio_only: optionAudioOnly.checked, audio_format: audioFormatSelect.value,
       subtitles: optionSubtitles.checked, languages: Array.from(subtitleLangSelect.selectedOptions).map(option => option.value),
       subtitle_format: subtitleFormatSelect.value, embed_subtitles: optionEmbedSubtitles.checked, thumbnail: optionThumbnail.checked };
   }
@@ -810,7 +996,11 @@ document.addEventListener("DOMContentLoaded", () => {
   function restoreModalSelection(review, info) {
     const equivalent = review.format && info.formats?.find(format => equivalentFormat(review.format, format));
     formatSelect.value = equivalent?.format_id || "";
+    if (optionCustomNaming) optionCustomNaming.checked = Boolean(review.custom_naming);
+    customTitleEdited = Boolean(review.title_edited);
+    revertedToCaptured = Boolean(review.reverted_to_captured);
     customTitleInput.value = review.title;
+    updateCustomNamingUI();
     optionAudioOnly.checked = review.audio_only && !optionAudioOnly.disabled;
     audioFormatSelect.value = review.audio_format;
     optionSubtitles.checked = review.subtitles && !optionSubtitles.disabled;
@@ -833,7 +1023,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (currentProbedData && !actionBusy) modalStartBtn.disabled = false;
   });
 
-  async function triggerProbe(url, fresh = false, candidate = null, review = null, { preserveAuth = false, expandAuth = false } = {}) {
+  async function triggerProbe(url, fresh = false, candidate = null, review = null, { preserveAuth = false, expandAuth = false, draftTitle = null } = {}) {
     const sequence = ++probeNumber;
     if (review === null) expiredProbeRefreshed = false;
     needsQualityChoice = false;
@@ -847,6 +1037,12 @@ document.addEventListener("DOMContentLoaded", () => {
       modalAuthDrawer.open = true;
     }
     showModalLoading();
+    if (typeof draftTitle === "string" && customTitleInput) {
+      customTitleInput.value = draftTitle;
+      customTitleEdited = true;
+      revertedToCaptured = false;
+      updateCustomNamingUI();
+    }
     updateDefaults();
     clearProbeRecovery();
     formatModal.classList.add("active");
@@ -861,7 +1057,10 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     try {
       const custom_auth = collectModalCustomAuth();
-      const info = await api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...(custom_auth ? { custom_auth } : {}) });
+      const [info] = await Promise.all([
+        api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...(custom_auth ? { custom_auth } : {}) }),
+        customNamingReady,
+      ]);
       if (sequence !== probeNumber || currentProbedUrl !== url) return;
       currentProbedData = info;
       showModalDetails(info);
@@ -928,6 +1127,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
     modalSingleVideoContent.style.display = "block";
     modalPlaylistContent.style.display = "none";
+
+    capturedProbedTitle = "";
+    customTitleEdited = false;
+    revertedToCaptured = false;
+    if (optionCustomNaming) optionCustomNaming.checked = customNamingEnabled;
+    if (customTitleInput) {
+      customTitleInput.value = customNamingEnabled && lastCustomTitle ? lastCustomTitle : "";
+    }
+    updateCustomNamingUI();
   }
 
   function showModalDetails(info) {
@@ -995,7 +1203,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
       modalThumbnail.src = info.thumbnail || "../icons/icon128.png";
       modalTitle.textContent = info.title || "Unknown Title";
-      customTitleInput.value = info.title || "";
+      capturedProbedTitle = info.title || "";
+      if (optionCustomNaming) optionCustomNaming.checked = customNamingEnabled;
+      if (!customTitleEdited) {
+        if (customNamingEnabled && lastCustomTitle) {
+          customTitleInput.value = lastCustomTitle;
+          revertedToCaptured = false;
+        } else {
+          customTitleInput.value = capturedProbedTitle;
+          revertedToCaptured = false;
+        }
+      }
+      updateCustomNamingUI();
       modalAuthor.textContent = info.uploader || "Unknown Uploader";
       modalDuration.textContent = info.duration ? formatDuration(info.duration) : "";
 
@@ -1043,6 +1262,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
       formatSelect.disabled = false;
       modalStartBtn.disabled = false;
+      if (customNamingEnabled && !modalAuthDrawer?.open) {
+        focusTitleInput(!lastCustomTitle && !customTitleEdited);
+      }
     }
   }
 
@@ -1055,10 +1277,14 @@ document.addEventListener("DOMContentLoaded", () => {
     currentProbedUrl = "";
     currentProbedData = null;
     currentCandidate = null;
+    capturedProbedTitle = "";
+    customTitleEdited = false;
+    revertedToCaptured = false;
     if (customTitleInput) customTitleInput.value = "";
     if (modalDownloadDirInput) modalDownloadDirInput.value = "";
     if (modalOutputTemplateInput) modalOutputTemplateInput.value = "";
     if (playlistDownloadDirInput) playlistDownloadDirInput.value = "";
+    updateCustomNamingUI();
   }
 
   modalCloseBtn.addEventListener("click", closeModal);
@@ -1096,8 +1322,21 @@ document.addEventListener("DOMContentLoaded", () => {
           embed_thumbnail: optionThumbnail.checked };
       }
       const custom_auth = collectModalCustomAuth();
-      await api.startDownload(currentProbedUrl, formatId, customTitleInput.value || currentProbedData.title,
+      const submittedTitle = customTitleInput.value.trim();
+      const finalTitle = submittedTitle || currentProbedData.title;
+      const capturedTrimmed = capturedProbedTitle.trim();
+      const shouldRememberCustomTitle = !currentProbedData.is_playlist
+        && Boolean(submittedTitle)
+        && !revertedToCaptured
+        && (
+          (customTitleEdited && submittedTitle !== capturedTrimmed)
+          || (Boolean(optionCustomNaming?.checked) && (customTitleEdited || submittedTitle === lastCustomTitle))
+        );
+      await api.startDownload(currentProbedUrl, formatId, finalTitle,
         currentProbedData.thumbnail, options, { candidate_id: currentCandidate?.id || null, probe_id: probeId, ...(custom_auth ? { custom_auth } : {}) });
+      if (shouldRememberCustomTitle) {
+        await persistCustomNamingState({ [LAST_CUSTOM_TITLE_KEY]: submittedTitle });
+      }
       videoUrlInput.value = "";
       closeModal();
       await api.sync();
@@ -1357,6 +1596,18 @@ document.addEventListener("DOMContentLoaded", () => {
         renderDetectedVideos(changes[`detected_videos_${activeTabId}`].newValue || []);
       }
       if (areaName === "local" && changes.requestObservationEnabled) void refreshPermissions();
+      if (areaName === "local" && (changes[CUSTOM_NAMING_ENABLED_KEY] || changes[LAST_CUSTOM_TITLE_KEY])) {
+        if (changes[CUSTOM_NAMING_ENABLED_KEY]) {
+          customNamingEnabled = changes[CUSTOM_NAMING_ENABLED_KEY].newValue === true;
+          if (optionCustomNaming) optionCustomNaming.checked = customNamingEnabled;
+        }
+        if (changes[LAST_CUSTOM_TITLE_KEY]) {
+          lastCustomTitle = typeof changes[LAST_CUSTOM_TITLE_KEY].newValue === "string"
+            ? changes[LAST_CUSTOM_TITLE_KEY].newValue.trim()
+            : "";
+        }
+        updateCustomNamingUI();
+      }
     });
   }
 

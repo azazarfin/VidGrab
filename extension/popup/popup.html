@@ -202,8 +202,22 @@
             </div>
 
             <div class="form-group field-gap" id="video-title-group">
-              <label for="custom-title-input">Title</label>
+              <div class="title-label-row">
+                <label for="custom-title-input">Title</label>
+                <label class="checkbox-container title-custom-toggle" for="option-custom-naming" title="Keep the last custom name you set so you can edit it for the next video">
+                  <input type="checkbox" id="option-custom-naming">
+                  <span class="checkbox-checkmark"></span>
+                  <span>Custom naming</span>
+                </label>
+              </div>
               <input type="text" id="custom-title-input" class="form-input" placeholder="Custom video title...">
+              <div class="title-helper-row" id="custom-naming-helper" hidden>
+                <span class="field-hint title-helper-text" id="custom-naming-hint"></span>
+                <div class="title-helper-actions">
+                  <button type="button" class="text-button inline-title-btn" id="load-last-title-btn" hidden>Use last</button>
+                  <button type="button" class="text-button inline-title-btn" id="reset-captured-title-btn" hidden>Use captured</button>
+                </div>
+              </div>
             </div>
 
             <div class="form-group field-gap" id="download-dir-group">

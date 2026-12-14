@@ -592,6 +592,14 @@ h4 { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
   accent-color: var(--accent);
 }
 
+.meta-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
 .meta-footer {
   display: flex;
   flex-wrap: wrap;
@@ -601,6 +609,47 @@ h4 { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
   color: var(--text-muted);
 }
 .dot-sep { color: var(--border-strong); }
+
+.custom-naming-toggle {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.custom-naming-toggle:hover {
+  color: var(--text);
+}
+
+.custom-naming-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.custom-naming-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.custom-naming-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.compact-link {
+  font-size: 12px;
+  padding: 0;
+  min-height: 22px;
+}
+.custom-naming-hint {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* Batch list */
 .batch-header {

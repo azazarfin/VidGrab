@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ClipboardEvent, FormEvent } from 'react';
 import type { DownloadOptions, DownloadParams, ProbeFormat, ProbeResult } from '../../../packages/protocol/generated/client';
 import { companionControl, companionSession, pickUrlListFile } from '../protocol';
@@ -31,6 +31,33 @@ interface Props {
 }
 
 type HostScopeMode = 'exact' | 'parent' | 'custom';
+
+const CUSTOM_NAMING_ENABLED_KEY = 'vidgrab.customNamingEnabled';
+const LAST_CUSTOM_TITLE_KEY = 'vidgrab.lastCustomTitle';
+
+function readStoredBoolean(key: string): boolean {
+  try {
+    return window.localStorage?.getItem(key) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredString(key: string): string {
+  try {
+    return (window.localStorage?.getItem(key) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredString(key: string, value: string) {
+  try {
+    window.localStorage?.setItem(key, value);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
 
 function formatOptionLabel(fmt: ProbeFormat): string {
   const parts = [fmt.resolution || 'audio/other', fmt.ext];
@@ -80,6 +107,56 @@ export function AddDownloadCard({
   const [scheduleLocal, setScheduleLocal] = useState('');
   const [downloadSubtitles, setDownloadSubtitles] = useState(false);
   const [embedThumbnail, setEmbedThumbnail] = useState(false);
+
+  // Sticky custom naming state (remembers the last custom title set by the user).
+  const initialCustomNaming = readStoredBoolean(CUSTOM_NAMING_ENABLED_KEY);
+  const initialLastCustomTitle = readStoredString(LAST_CUSTOM_TITLE_KEY);
+  const [customNaming, setCustomNaming] = useState(initialCustomNaming);
+  const [lastCustomTitle, setLastCustomTitle] = useState(initialLastCustomTitle);
+  const [customTitle, setCustomTitle] = useState(initialCustomNaming ? initialLastCustomTitle : '');
+  const [customTitleEdited, setCustomTitleEdited] = useState(false);
+  const [revertedToCaptured, setRevertedToCaptured] = useState(false);
+  const customTitleInputRef = useRef<HTMLInputElement | null>(null);
+
+  function focusCustomTitle(selectAll = false) {
+    requestAnimationFrame(() => {
+      const el = customTitleInputRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(selectAll ? 0 : len, len);
+      } catch {
+        // Ignore selection errors on unsupported inputs.
+      }
+    });
+  }
+
+  function handleToggleCustomNaming(enabled: boolean) {
+    setCustomNaming(enabled);
+    writeStoredString(CUSTOM_NAMING_ENABLED_KEY, String(enabled));
+    const current = customTitle.trim();
+    const captured = (probeResult?.title || '').trim();
+    if (enabled) {
+      setRevertedToCaptured(false);
+      if (lastCustomTitle && (!customTitleEdited || !current || current === captured)) {
+        setCustomTitle(lastCustomTitle);
+        setCustomTitleEdited(false);
+        focusCustomTitle(false);
+      } else if (!lastCustomTitle) {
+        if (!current && captured) {
+          setCustomTitle(captured);
+        }
+        focusCustomTitle(true);
+      } else {
+        focusCustomTitle(false);
+      }
+    } else if (!customTitleEdited || current === lastCustomTitle) {
+      setCustomTitle(captured);
+      setCustomTitleEdited(false);
+      setRevertedToCaptured(false);
+    }
+  }
 
   // Batch URL list state.
   const [batchUrls, setBatchUrls] = useState<Array<{ url: string; selected: boolean; error?: string }>>([]);
@@ -233,6 +310,11 @@ export function AddDownloadCard({
       }
     }
 
+    const trimmedCustom = customTitle.trim();
+    if (includeProbe && !probeResult?.is_playlist && trimmedCustom) {
+      params.title = trimmedCustom;
+    }
+
     if (Object.keys(options).length > 0) {
       params.options = options;
     }
@@ -279,6 +361,18 @@ export function AddDownloadCard({
       });
       setProbeResult(result);
       setSelectedFormatId('');
+      if (!result.is_playlist) {
+        if (customTitleEdited) {
+          // Keep user's custom title edit across inspection.
+        } else if (customNaming && lastCustomTitle) {
+          setCustomTitle(lastCustomTitle);
+          setRevertedToCaptured(false);
+          focusCustomTitle(false);
+        } else {
+          setCustomTitle(result.title || '');
+          setRevertedToCaptured(false);
+        }
+      }
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -292,11 +386,29 @@ export function AddDownloadCard({
       const validUrl = validateHttpUrl(url);
       const authRef = await mintVolatileAuthRef(validUrl);
       const params = buildParams(validUrl, true, authRef);
+      const submittedTitle = customTitle.trim();
+      const capturedTitle = probeResult && probeResult.url === validUrl ? (probeResult.title || '').trim() : '';
+      const shouldRememberCustomTitle = !probeResult?.is_playlist
+        && Boolean(submittedTitle)
+        && !revertedToCaptured
+        && (
+          (customTitleEdited && submittedTitle !== capturedTitle)
+          || (customNaming && (customTitleEdited || submittedTitle === lastCustomTitle))
+        );
       await onEnqueue(params);
+      let nextLastTitle = lastCustomTitle;
+      if (shouldRememberCustomTitle) {
+        nextLastTitle = submittedTitle;
+        setLastCustomTitle(submittedTitle);
+        writeStoredString(LAST_CUSTOM_TITLE_KEY, submittedTitle);
+      }
       setUrl('');
       setProbeResult(null);
       setSelectedFormatId('');
       setSnippetBanner('');
+      setCustomTitleEdited(false);
+      setRevertedToCaptured(false);
+      setCustomTitle(customNaming ? nextLastTitle : '');
     } catch (reason) {
       onError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -440,6 +552,10 @@ export function AddDownloadCard({
               if (probeResult && next.trim() !== probeResult.url) {
                 setProbeResult(null);
                 setSelectedFormatId('');
+                if (!customTitleEdited) {
+                  setCustomTitle(customNaming ? lastCustomTitle : '');
+                  setRevertedToCaptured(false);
+                }
               }
             }}
           />
@@ -459,6 +575,73 @@ export function AddDownloadCard({
             </button>
           </div>
         </div>
+
+        {(customNaming || (probeResult && !probeResult.is_playlist)) && (
+          <div className="custom-naming-bar">
+            <div className="custom-naming-head">
+              <label htmlFor="desktop-custom-title" className="field-label">
+                {customNaming ? 'Custom filename / title' : 'Filename / title'}
+              </label>
+              <div className="custom-naming-actions">
+                {lastCustomTitle && customTitle.trim() !== lastCustomTitle && (
+                  <button
+                    type="button"
+                    className="link-button compact-link"
+                    onClick={() => {
+                      setCustomTitle(lastCustomTitle);
+                      setCustomTitleEdited(false);
+                      setRevertedToCaptured(false);
+                      focusCustomTitle(false);
+                    }}
+                  >
+                    Use last
+                  </button>
+                )}
+                {probeResult?.title && customTitle.trim() !== probeResult.title.trim() && (
+                  <button
+                    type="button"
+                    className="link-button compact-link"
+                    onClick={() => {
+                      setCustomTitle(probeResult.title || '');
+                      setCustomTitleEdited(false);
+                      setRevertedToCaptured(true);
+                      focusCustomTitle(false);
+                    }}
+                  >
+                    Use captured
+                  </button>
+                )}
+              </div>
+            </div>
+            <input
+              ref={customTitleInputRef}
+              id="desktop-custom-title"
+              type="text"
+              value={customTitle}
+              placeholder={lastCustomTitle || 'Type a custom title (reused for your next video)…'}
+              onChange={event => {
+                setCustomTitle(event.target.value);
+                setCustomTitleEdited(true);
+                setRevertedToCaptured(false);
+              }}
+            />
+            {customNaming && (
+              <p className="helper custom-naming-hint">
+                {lastCustomTitle
+                  ? customTitle.trim() === lastCustomTitle
+                    ? probeResult?.title && probeResult.title.trim() !== lastCustomTitle
+                      ? `Reusing previous custom name · Captured: ${probeResult.title}`
+                      : 'Reusing your previous custom name — edit for this video.'
+                    : revertedToCaptured && probeResult?.title
+                      ? `Using captured name · Last custom kept: ${lastCustomTitle}`
+                      : probeResult?.title && probeResult.title.trim() !== customTitle.trim()
+                        ? `New custom name · Captured: ${probeResult.title}`
+                        : 'Will remember this custom name for your next download.'
+                  : 'Set a custom name — it will stay pre-filled for your next download.'}
+              </p>
+            )}
+          </div>
+        )}
 
         {snippetBanner && (
           <div className="inline-notice success-tint" role="status">
@@ -739,11 +922,27 @@ export function AddDownloadCard({
           </div>
         )}
 
-        <p className="helper meta-footer" id="download-help">
-          <span>Format: <code>{defaultFormat || 'Loading…'}</code></span>
-          <span className="dot-sep" aria-hidden="true">·</span>
-          <span className="path-text">Save to: <code>{downloadDir || 'Loading…'}</code></span>
-        </p>
+        <div className="meta-footer-row">
+          <p className="helper meta-footer" id="download-help">
+            <span>Format: <code>{defaultFormat || 'Loading…'}</code></span>
+            <span className="dot-sep" aria-hidden="true">·</span>
+            <span className="path-text">Save to: <code>{downloadDir || 'Loading…'}</code></span>
+          </p>
+          <label
+            className="checkbox-label custom-naming-toggle"
+            title={lastCustomTitle
+              ? `Keep and edit your previous custom name ("${lastCustomTitle}")`
+              : 'Keep the last custom name you set so you can edit it for the next video'}
+          >
+            <input
+              id="option-custom-naming"
+              type="checkbox"
+              checked={customNaming}
+              onChange={event => handleToggleCustomNaming(event.target.checked)}
+            />
+            <span>Custom naming</span>
+          </label>
+        </div>
       </form>
 
       {showPaste && (
