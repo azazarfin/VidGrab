@@ -7,6 +7,28 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+fn is_bangla_consonant(ch: char) -> bool {
+    matches!(
+        ch,
+        'ক'..='হ' | '\u{09DC}' | '\u{09DD}' | '\u{09DF}'
+    )
+}
+
+fn is_bangla_vowel_sign(ch: char) -> bool {
+    matches!(ch, 'া' | 'ি' | 'ী' | 'ু' | 'ূ' | 'ৃ' | 'ে' | 'ৈ' | 'ো' | 'ৌ' | '\u{09D7}')
+}
+
+fn is_emoji_or_symbol_noise(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1F000..=0x1FAFF // Emoji, pictographs, regional indicator flags
+        | 0x2600..=0x27BF // Misc symbols & dingbats
+        | 0xFE00..=0xFE0F // Variation selectors
+        | 0x200D // Zero-width joiner
+    )
+}
+
 fn transliterate_bangla_char(ch: char) -> Option<&'static str> {
     match ch {
         'অ' => Some("o"),
@@ -57,13 +79,15 @@ fn transliterate_bangla_char(ch: char) -> Option<&'static str> {
         '৭' => Some("7"),
         '৮' => Some("8"),
         '৯' => Some("9"),
+        '\u{0964}' | '\u{0965}' => Some(" "),
         _ => None,
     }
 }
 
 pub fn sanitize_filename(raw: &str, transliterate_bangla: bool) -> String {
+    let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len().min(180));
-    for ch in raw.chars() {
+    for (idx, &ch) in chars.iter().enumerate() {
         if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
             out.push(' ');
             continue;
@@ -71,6 +95,18 @@ pub fn sanitize_filename(raw: &str, transliterate_bangla: bool) -> String {
         if transliterate_bangla {
             if let Some(mapped) = transliterate_bangla_char(ch) {
                 out.push_str(mapped);
+                // Insert inherent 'o' when a bare Bangla consonant is followed by another
+                // Bangla consonant (not a vowel kar sign, hasanta '্', or word boundary).
+                if is_bangla_consonant(ch) {
+                    if let Some(&next) = chars.get(idx + 1) {
+                        if is_bangla_consonant(next) && !is_bangla_vowel_sign(next) && next != '্' {
+                            out.push('o');
+                        }
+                    }
+                }
+                continue;
+            }
+            if is_emoji_or_symbol_noise(ch) {
                 continue;
             }
         }
@@ -82,7 +118,7 @@ pub fn sanitize_filename(raw: &str, transliterate_bangla: bool) -> String {
         .trim_matches(|c: char| c == '.' || c.is_whitespace())
         .to_owned();
 
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_' || c == '-') {
         trimmed = "download".to_owned();
     }
 
@@ -138,6 +174,9 @@ mod tests {
         assert_eq!(sanitize_filename("foo/bar:baz*?.mp4", true), "foo bar baz .mp4");
         assert_eq!(sanitize_filename("বাংলা ভিডিও", false), "বাংলা ভিডিও");
         assert_eq!(sanitize_filename("বাংলা", true), "bangla");
+        assert_eq!(sanitize_filename("মিশরে প্রথম দিন 🇪🇬", true), "mishore prothom din");
+        assert_eq!(sanitize_filename("মিশরে প্রথম দিন 🇪🇬", false), "মিশরে প্রথম দিন 🇪🇬");
+        assert_eq!(sanitize_filename("_", true), "download");
         assert_eq!(sanitize_filename("CON", false), "_CON");
         assert_eq!(sanitize_filename("   ...  ", false), "download");
     }

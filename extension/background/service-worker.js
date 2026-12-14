@@ -122,7 +122,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void self.vidGrabDiscovery[action](message, sender).then(respond, () => respond({ success: false }));
     return true;
   } else if (message.type === 'open_popup') {
-    chrome.action?.openPopup?.();
+    try { Promise.resolve(chrome.action?.openPopup?.()).catch(() => {}); } catch {}
   }
   return false;
 });

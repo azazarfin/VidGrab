@@ -790,4 +790,26 @@ for (const browser of ['chrome', 'firefox']) {
     assert.deepEqual(editedAuth.allowed_header_hosts, ['*.cdn.fixture.invalid']);
     assert.ok(!JSON.stringify(e.storage).includes('edited-jwt-token'));
   });
+
+  test(browser + ': YouTube watch page deduplicates blob/embed aliases and ignores accounts.youtube.com', async () => {
+    const ytWatch = 'https://www.youtube.com/watch?v=VsxKwTZa89c';
+    const e = environment(browser, {}, { tabUrl: ytWatch });
+    const m = e.context.vidGrabMedia;
+    assert.equal(m.knownPage(ytWatch), true);
+    assert.equal(m.knownPage('https://www.youtube.com/shorts/VsxKwTZa89c'), true);
+    assert.equal(m.knownPage('https://www.youtube.com/'), false);
+    assert.equal(m.knownPage('https://accounts.youtube.com/RotateCookiesPage?origin=https://www.youtube.com'), false);
+    assert.equal(m.knownPage('https://studio.youtube.com/channel/UC123'), false);
+    assert.equal(m.cleanTitle('(3) First Day in Egypt 🇪🇬 - YouTube', ytWatch), 'First Day in Egypt 🇪🇬');
+
+    await e.message(report(ytWatch, [
+      { media_url: ytWatch, source: 'page', title: 'First Day in Egypt 🇪🇬' },
+      { media_url: 'blob:https://www.youtube.com/11111111-2222-3333-4444-555555555555', source: 'element', title: 'First Day in Egypt 🇪🇬' },
+      { media_url: 'https://www.youtube.com/embed/VsxKwTZa89c', source: 'metadata', title: 'First Day in Egypt 🇪🇬' },
+    ], 1), { ...sender(e, 0, ytWatch), tab: { id: 0, url: ytWatch } });
+    await new Promise(setImmediate);
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].media_url, ytWatch);
+    assert.equal(e.storage.detected_videos_0[0].source, 'page');
+  });
 }

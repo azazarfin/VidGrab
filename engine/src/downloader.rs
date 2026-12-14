@@ -1228,7 +1228,14 @@ fn ytdlp_base_download_args() -> &'static [&'static str] {
         "postprocess:VGPOST:%(progress.status)s|%(progress.postprocessor)s|%(info.title)s",
         "--print",
         "after_move:VGFILE:%(filepath)s",
+        "--print",
+        "after_move:VGTITLE:%(title)s",
     ]
+}
+
+fn is_default_filename_template(template: &str) -> bool {
+    let trimmed = template.trim();
+    trimmed.is_empty() || trimmed == "%(title)s.%(ext)s"
 }
 
 /// Optional yt-dlp sidecar execution for YouTube/1800+ extractor sites, forwarding Bearer/custom headers cleanly.
@@ -1236,8 +1243,10 @@ fn ytdlp_base_download_args() -> &'static [&'static str] {
 async fn download_with_ytdlp(
     ytdlp: &Path,
     tools: &MediaTools,
+    job_id: &str,
     url: &str,
     format_id: &str,
+    preferred_title: Option<&str>,
     audio_only: bool,
     audio_format: &str,
     auth: Option<&AuthContext>,
@@ -1251,7 +1260,17 @@ async fn download_with_ytdlp(
         .await
         .map_err(|e| DownloadError::permanent("INTERNAL_ERROR", e.to_string()))?;
     let cookie_file = write_temp_cookie_file(auth, temp_dir).await;
-    let out_template = output_dir.join(&settings.filename_template);
+    let use_staged_rename = is_default_filename_template(&settings.filename_template);
+    let safe_job_tag: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let out_template = if use_staged_rename {
+        output_dir.join(format!(".vidgrab-{safe_job_tag}.%(ext)s"))
+    } else {
+        output_dir.join(&settings.filename_template)
+    };
 
     let mut cmd = tokio::process::Command::new(ytdlp);
     cmd.kill_on_drop(true);
@@ -1259,9 +1278,10 @@ async fn download_with_ytdlp(
         .arg("-o")
         .arg(&out_template);
 
-    if settings.transliterate_bangla_filenames {
-        cmd.arg("--restrict-filenames");
-    }
+    // Note: never pass `--restrict-filenames` to yt-dlp, because it strips all
+    // non-ASCII scripts (turning Bangla titles like "মিশরে প্রথম দিন" into "_.webm").
+    // Instead we apply VidGrab's phonetic Bangla transliterator & safe filename
+    // sanitizer (`allocate_output_path`) cleanly after download finishes.
     if settings.download_threads > 1 {
         cmd.args(["-N", &settings.download_threads.to_string()]);
     }
@@ -1271,8 +1291,14 @@ async fn download_with_ytdlp(
     tools.apply_ytdlp_runtime_env(&mut cmd);
     if audio_only {
         cmd.args(["-x", "--audio-format", audio_format, "-f", "bestaudio/best"]);
-    } else if !format_id.is_empty() && format_id != "direct" {
-        cmd.args(["-f", format_id]);
+    } else {
+        if !format_id.is_empty() && format_id != "direct" {
+            cmd.args(["-f", format_id]);
+        }
+        if matches!(settings.postprocess_codec.as_str(), "mp4" | "mkv" | "webm") {
+            cmd.args(["--merge-output-format", &settings.postprocess_codec]);
+            cmd.args(["--remux-video", &settings.postprocess_codec]);
+        }
     }
     attach_ytdlp_auth(&mut cmd, auth, cookie_file.as_deref());
     cmd.arg(url);
@@ -1315,6 +1341,7 @@ async fn download_with_ytdlp(
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut final_file: Option<String> = None;
+    let mut printed_title: Option<String> = None;
 
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -1335,6 +1362,11 @@ async fn download_with_ytdlp(
                     let p = path.trim();
                     if !p.is_empty() {
                         final_file = Some(p.to_owned());
+                    }
+                } else if let Some(t) = trimmed.strip_prefix("VGTITLE:") {
+                    let t = t.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("na") {
+                        printed_title = Some(t.to_owned());
                     }
                 } else if trimmed.starts_with("VGPROG:") || trimmed.starts_with("VGPOST:") {
                     let maybe_update = tracker
@@ -1374,30 +1406,74 @@ async fn download_with_ytdlp(
         ));
     }
 
-    let path = final_file.unwrap_or_default();
-    let size = if !path.is_empty() {
-        tokio::fs::metadata(&path).await.map(|m| m.len()).ok()
+    let last_title = printed_title
+        .or_else(|| {
+            tracker
+                .lock()
+                .ok()
+                .map(|t| t.last_title.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let display_title = preferred_title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!last_title.is_empty()).then(|| last_title.clone()))
+        .unwrap_or_else(|| "Download".to_owned());
+
+    let raw_path = final_file.unwrap_or_default();
+    let mut final_path = raw_path.clone();
+    if !raw_path.is_empty() {
+        let src = PathBuf::from(&raw_path);
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let existing_stem = src
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let needs_rename = use_staged_rename
+            || settings.transliterate_bangla_filenames
+            || existing_stem.is_empty()
+            || existing_stem.chars().all(|c| c == '_' || c == '-' || c.is_whitespace());
+        if needs_rename && src.exists() {
+            let target_dir = src.parent().unwrap_or(output_dir);
+            let stem_source = if use_staged_rename
+                || existing_stem.is_empty()
+                || existing_stem.chars().all(|c| c == '_' || c == '-' || c.is_whitespace())
+            {
+                display_title.as_str()
+            } else {
+                existing_stem
+            };
+            let dest = allocate_output_path(
+                target_dir,
+                stem_source,
+                ext,
+                settings.transliterate_bangla_filenames,
+            );
+            if dest != src {
+                if tokio::fs::rename(&src, &dest).await.is_ok() {
+                    final_path = dest.to_string_lossy().into_owned();
+                } else if tokio::fs::copy(&src, &dest).await.is_ok() {
+                    let _ = tokio::fs::remove_file(&src).await;
+                    final_path = dest.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
+    let size = if !final_path.is_empty() {
+        tokio::fs::metadata(&final_path).await.map(|m| m.len()).ok()
     } else {
         None
     };
-    let last_title = tracker
-        .lock()
-        .ok()
-        .map(|t| t.last_title.clone())
-        .unwrap_or_default();
-    let title = if !last_title.is_empty() {
-        last_title
-    } else {
-        Path::new(&path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Download")
-            .to_owned()
-    };
     Ok(DownloadOutcome {
-        file_path: path,
+        file_path: final_path,
         file_size: size,
-        title,
+        title: display_title,
     })
 }
 
@@ -1431,8 +1507,10 @@ pub async fn execute_download(
         return download_with_ytdlp(
             ytdlp,
             tools,
+            job_id,
             url,
             format_id,
+            title,
             audio_only,
             audio_format,
             auth,
@@ -1568,8 +1646,10 @@ pub async fn execute_download(
             return download_with_ytdlp(
                 ytdlp,
                 tools,
+                job_id,
                 url,
                 format_id,
+                title,
                 audio_only,
                 audio_format,
                 auth,
@@ -1681,6 +1761,7 @@ mod tests {
         assert!(args.contains(&"--progress"), "must pass --progress when --print is used");
         assert!(args.contains(&"--newline"));
         assert!(args.contains(&"--print"));
+        assert!(!args.contains(&"--restrict-filenames"), "must never pass --restrict-filenames (destroys Bangla titles)");
 
         // Multi-stream (bestvideo+bestaudio) advances monotonically: video 0..88%, audio 88..98%, merge 99%.
         let mut tracker = YtDlpProgressTracker::new(true);

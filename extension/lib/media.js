@@ -4,6 +4,44 @@
   const MAX_CANDIDATES = 128;
   const sites = ['youtube.com', 'youtu.be', 'vimeo.com', 'dailymotion.com', 'twitch.tv',
     'twitter.com', 'x.com', 'reddit.com', 'facebook.com', 'instagram.com', 'tiktok.com', 'bilibili.com'];
+  const IGNORED_SUBDOMAIN_PREFIXES = ['accounts.', 'auth.', 'login.', 'consent.', 'oauth.', 'static.',
+    'staticxx.', 'pixel.', 'ads.', 'adservice.', 'studio.', 'platform.', 'apis.', 'ogs.', 'notifications.'];
+
+  function youtubeVideoId(url) {
+    const parsed = httpUrl(url);
+    if (!parsed) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'youtu.be') {
+      const seg = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[A-Za-z0-9_-]{6,20}$/u.test(seg) ? seg : null;
+    }
+    if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com'
+        || host === 'music.youtube.com' || host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com') {
+      if (parsed.pathname === '/watch') {
+        const v = parsed.searchParams.get('v') || '';
+        return /^[A-Za-z0-9_-]{6,20}$/u.test(v) ? v : null;
+      }
+      const match = /^\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{6,20})/u.exec(parsed.pathname);
+      return match ? match[1] : null;
+    }
+    return null;
+  }
+
+  function cleanTitle(raw, url = '') {
+    let text = typeof raw === 'string' ? raw.replace(/\s+/gu, ' ').trim() : '';
+    if (!text) return '';
+    // Strip leading notification count like "(2) Video Title - YouTube"
+    text = text.replace(/^\(\d+\)\s+/u, '');
+    const host = httpUrl(url)?.hostname.toLowerCase() || '';
+    if (host.includes('youtube.com') || host === 'youtu.be') {
+      text = text.replace(/\s+-\s+YouTube(?:\s+Music)?$/iu, '').trim();
+    } else if (host.includes('vimeo.com')) {
+      text = text.replace(/\s+on\s+Vimeo$/iu, '').trim();
+    } else if (host.includes('twitch.tv')) {
+      text = text.replace(/\s+-\s+Twitch$/iu, '').trim();
+    }
+    return text.slice(0, 512);
+  }
 
   function httpUrl(value) {
     if (typeof value !== 'string' || !value || value.length > 16384 || /[\u0000-\u0020\u007f]/u.test(value)) return null;
@@ -56,8 +94,21 @@
     return from.origin + '/';
   }
   function knownPage(url) {
-    const host = httpUrl(url)?.hostname.toLowerCase();
-    return Boolean(host && sites.some(site => host === site || host.endsWith('.' + site)));
+    const parsed = httpUrl(url);
+    if (!parsed) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (IGNORED_SUBDOMAIN_PREFIXES.some(prefix => host.startsWith(prefix))) return false;
+    if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) {
+      if (!['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com'].includes(host)) {
+        return false;
+      }
+      if (youtubeVideoId(url)) return true;
+      return parsed.pathname === '/playlist' && Boolean(parsed.searchParams.get('list'));
+    }
+    if (host === 'youtu.be') return Boolean(youtubeVideoId(url));
+    if (!sites.some(site => host === site || host.endsWith('.' + site))) return false;
+    // Ignore bare homepages (e.g. https://vimeo.com/) that are not specific media pages.
+    return parsed.pathname.length > 1 || parsed.search.length > 1;
   }
 
   function candidate(input, scope) {
@@ -89,10 +140,35 @@
         if (previous.confidence === 'hint' && item.confidence === 'observed') {
           previous.confidence = item.confidence; previous.source = item.source;
         }
+        if (item.has_auth_headers) previous.has_auth_headers = true;
       } else if (merged.size < MAX_CANDIDATES) merged.set(item.media_url, item);
     }
-    return [...merged.values()];
+
+    const list = [...merged.values()];
+    const pageUrls = new Set();
+    const pageYtIds = new Set();
+    for (const item of list) {
+      if (item.source === 'page' && !item.browser_local) {
+        pageUrls.add(item.url);
+        const ytid = youtubeVideoId(item.url);
+        if (ytid) pageYtIds.add(ytid);
+      }
+    }
+
+    if (pageUrls.size === 0 && pageYtIds.size === 0) return list;
+
+    return list.filter(item => {
+      if (item.source === 'page') return true;
+      // Drop redundant MSE blob: stream duplicates when the canonical media page URL is already present.
+      if (item.browser_local && pageUrls.has(item.url)) return false;
+      // Drop redundant og:video / embed aliases pointing to the exact same YouTube video ID.
+      if (item.source === 'metadata') {
+        const ytid = youtubeVideoId(item.media_url);
+        if (ytid && pageYtIds.has(ytid)) return false;
+      }
+      return true;
+    });
   }
 
-  global.vidGrabMedia = { MAX_CANDIDATES, httpUrl, resolve, contentType, kind, mediaHint, referrerPolicy, referrer, knownPage, candidate, deduplicate };
+  global.vidGrabMedia = { MAX_CANDIDATES, httpUrl, resolve, contentType, kind, mediaHint, referrerPolicy, referrer, knownPage, youtubeVideoId, cleanTitle, candidate, deduplicate };
 })(globalThis);
