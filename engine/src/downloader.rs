@@ -497,6 +497,7 @@ async fn probe_with_ytdlp(
 ) -> Result<Value, DownloadError> {
     let cookie_file = write_temp_cookie_file(auth, temp_dir).await;
     let mut cmd = tokio::process::Command::new(ytdlp);
+    cmd.kill_on_drop(true);
     cmd.args([
         "--dump-single-json",
         "--flat-playlist",
@@ -509,7 +510,18 @@ async fn probe_with_ytdlp(
     attach_ytdlp_auth(&mut cmd, auth, cookie_file.as_deref());
     cmd.arg(url);
 
-    let output = cmd.output().await;
+    let output = match tokio::time::timeout(Duration::from_secs(35), cmd.output()).await {
+        Ok(res) => res,
+        Err(_) => {
+            if let Some(ref cf) = cookie_file {
+                let _ = tokio::fs::remove_file(cf).await;
+            }
+            return Err(DownloadError::permanent(
+                "NETWORK_ERROR",
+                "Timed out inspecting media URL — retry or check your connection",
+            ));
+        }
+    };
     if let Some(ref cf) = cookie_file {
         let _ = tokio::fs::remove_file(cf).await;
     }
@@ -517,58 +529,133 @@ async fn probe_with_ytdlp(
     let output = output.map_err(|e| DownloadError::permanent("COMPONENT_MISSING", e.to_string()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("401") || stderr.contains("403") || stderr.to_ascii_lowercase().contains("sign in") {
+        let lower = stderr.to_ascii_lowercase();
+        if stderr.contains("401") || stderr.contains("403") || lower.contains("sign in") {
             return Err(DownloadError::auth_required(
                 "Authentication required (share cookies or Bearer token)",
             ));
         }
-        return Err(DownloadError::permanent(
-            "UNSUPPORTED_MEDIA",
-            stderr.lines().last().unwrap_or("yt-dlp failed to inspect this URL"),
-        ));
+        if stderr.contains("429") || lower.contains("too many requests") {
+            return Err(DownloadError::permanent(
+                "RATE_LIMITED",
+                "Rate limited by media server — wait a moment and try again",
+            ));
+        }
+        let raw_line = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp failed to inspect this URL")
+            .trim();
+        let clean_line = raw_line
+            .strip_prefix("ERROR:")
+            .unwrap_or(raw_line)
+            .trim()
+            .chars()
+            .take(300)
+            .collect::<String>();
+        if lower.contains("timed out")
+            || lower.contains("failed to resolve")
+            || lower.contains("unable to download webpage")
+            || lower.contains("connection reset")
+        {
+            return Err(DownloadError::permanent("NETWORK_ERROR", clean_line));
+        }
+        return Err(DownloadError::permanent("UNSUPPORTED_MEDIA", clean_line));
     }
 
     let info: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| DownloadError::permanent("INTERNAL_ERROR", format!("Invalid yt-dlp JSON: {e}")))?;
 
+    Ok(build_probe_result_from_ytdlp_json(
+        url,
+        &info,
+        format_limit,
+        entry_limit,
+    ))
+}
+
+const MAX_PROBE_JSON_BYTES: usize = 56_000;
+const MAX_SAFE_JSON_INT: u64 = 9_007_199_254_740_991;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn non_neg_f64(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn safe_u64(value: Option<&Value>) -> Option<u64> {
+    let raw = value?;
+    if let Some(u) = raw.as_u64() {
+        return Some(u.min(MAX_SAFE_JSON_INT));
+    }
+    raw.as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v as u64).min(MAX_SAFE_JSON_INT))
+}
+
+fn bounded_str(value: Option<&Value>, max_chars: usize) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(|s| truncate_chars(s, max_chars))
+}
+
+fn build_probe_result_from_ytdlp_json(
+    url: &str,
+    info: &Value,
+    format_limit: usize,
+    entry_limit: usize,
+) -> Value {
     let is_playlist = info.get("_type").and_then(Value::as_str) == Some("playlist")
         || info.get("entries").and_then(Value::as_array).is_some();
-    let title = info
-        .get("title")
+    let title = truncate_chars(
+        info.get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Inspected media"),
+        512,
+    );
+    let safe_url = truncate_chars(url, 16_384);
+    let thumbnail = info
+        .get("thumbnail")
         .and_then(Value::as_str)
-        .unwrap_or("Inspected media")
-        .chars()
-        .take(512)
-        .collect::<String>();
+        .filter(|s| s.chars().count() <= 16_384)
+        .map(str::to_owned);
+    let duration = non_neg_f64(info.get("duration"));
+    let uploader = bounded_str(info.get("uploader"), 512);
+    let probe_id = format!("ytdlp-probe-{}", uuid::Uuid::new_v4());
 
     let mut formats = Vec::new();
     let mut format_count = 0usize;
-    if let Some(raw_formats) = info.get("formats").and_then(Value::as_array) {
-        format_count = raw_formats.len();
-        for f in raw_formats.iter().rev().take(format_limit) {
-            let Some(fid) = f.get("format_id").and_then(Value::as_str) else { continue; };
-            let ext = f.get("ext").and_then(Value::as_str).unwrap_or("mp4");
-            let res = f
-                .get("resolution")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
+    if !is_playlist {
+        if let Some(raw_formats) = info.get("formats").and_then(Value::as_array) {
+            format_count = raw_formats.len();
+            for f in raw_formats.iter().rev().take(format_limit) {
+                let Some(fid) = f.get("format_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ext = truncate_chars(f.get("ext").and_then(Value::as_str).unwrap_or("mp4"), 32);
+                let res = bounded_str(f.get("resolution"), 128).or_else(|| {
                     f.get("height")
                         .and_then(Value::as_u64)
                         .map(|h| format!("{h}p"))
                 });
-            formats.push(json!({
-                "format_id": fid,
-                "ext": ext,
-                "resolution": res,
-                "filesize": f.get("filesize").and_then(Value::as_u64),
-                "filesize_approx": f.get("filesize_approx").and_then(Value::as_u64),
-                "vcodec": f.get("vcodec").and_then(Value::as_str),
-                "acodec": f.get("acodec").and_then(Value::as_str),
-                "fps": f.get("fps").and_then(Value::as_f64),
-                "tbr": f.get("tbr").and_then(Value::as_f64),
-                "container": f.get("container").and_then(Value::as_str),
-            }));
+                formats.push(json!({
+                    "format_id": truncate_chars(fid, 1024),
+                    "ext": ext,
+                    "resolution": res,
+                    "filesize": safe_u64(f.get("filesize")),
+                    "filesize_approx": safe_u64(f.get("filesize_approx")),
+                    "vcodec": bounded_str(f.get("vcodec"), 128),
+                    "acodec": bounded_str(f.get("acodec"), 128),
+                    "fps": non_neg_f64(f.get("fps")),
+                    "tbr": non_neg_f64(f.get("tbr")),
+                    "container": bounded_str(f.get("container"), 128),
+                }));
+            }
         }
     }
 
@@ -583,33 +670,59 @@ async fn probe_with_ytdlp(
                     .and_then(Value::as_str)
                     .or_else(|| e.get("webpage_url").and_then(Value::as_str))
                     .unwrap_or(url);
+                let e_thumb = e
+                    .get("thumbnail")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.chars().count() <= 16_384)
+                    .map(str::to_owned);
                 entries.push(json!({
-                    "id": e.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| format!("entry-{}", idx + 1)),
-                    "title": e.get("title").and_then(Value::as_str).unwrap_or("Untitled").chars().take(512).collect::<String>(),
-                    "duration": e.get("duration").and_then(Value::as_f64),
-                    "thumbnail": e.get("thumbnail").and_then(Value::as_str),
-                    "url": e_url,
+                    "id": bounded_str(e.get("id"), 256).unwrap_or_else(|| format!("entry-{}", idx + 1)),
+                    "title": truncate_chars(e.get("title").and_then(Value::as_str).unwrap_or("Untitled"), 512),
+                    "duration": non_neg_f64(e.get("duration")),
+                    "thumbnail": e_thumb,
+                    "url": truncate_chars(e_url, 16_384),
                 }));
             }
         }
     }
 
-    Ok(json!({
-        "probe_id": format!("ytdlp-probe-{}", uuid::Uuid::new_v4()),
-        "url": url,
-        "title": title,
-        "thumbnail": info.get("thumbnail").and_then(Value::as_str),
-        "duration": info.get("duration").and_then(Value::as_f64),
-        "uploader": info.get("uploader").and_then(Value::as_str).map(|s| s.chars().take(512).collect::<String>()),
-        "is_playlist": is_playlist,
-        "entries": if is_playlist { Some(entries) } else { None },
-        "formats": if !is_playlist { Some(formats) } else { None },
-        "subtitles": null,
-        "format_count": format_count,
-        "entry_count": entry_count,
-        "formats_truncated": format_count > format_limit,
-        "entries_truncated": entry_count > entry_limit,
-    }))
+    // Keep serialized probe payload safely under the 64 KiB IPC framing limit.
+    let build_value = |fmts: &[Value], ents: &[Value]| -> Value {
+        json!({
+            "probe_id": &probe_id,
+            "url": &safe_url,
+            "title": &title,
+            "thumbnail": &thumbnail,
+            "duration": duration,
+            "uploader": &uploader,
+            "is_playlist": is_playlist,
+            "entries": if is_playlist { Some(ents) } else { None },
+            "formats": if !is_playlist { Some(fmts) } else { None },
+            "subtitles": null,
+            "format_count": format_count,
+            "entry_count": entry_count,
+            "formats_truncated": !is_playlist && format_count > fmts.len(),
+            "entries_truncated": is_playlist && entry_count > ents.len(),
+        })
+    };
+
+    let mut result = build_value(&formats, &entries);
+    while serde_json::to_vec(&result)
+        .map(|b| b.len() > MAX_PROBE_JSON_BYTES)
+        .unwrap_or(false)
+    {
+        if is_playlist && entries.len() > 1 {
+            let next_len = (entries.len() * 3) / 4;
+            entries.truncate(next_len.max(1));
+        } else if !is_playlist && formats.len() > 1 {
+            let next_len = (formats.len() * 3) / 4;
+            formats.truncate(next_len.max(1));
+        } else {
+            break;
+        }
+        result = build_value(&formats, &entries);
+    }
+    result
 }
 
 /// High-speed Pure-Rust direct HTTP download with parallel Range chunking and byte-accurate resume.
@@ -1302,4 +1415,78 @@ pub async fn execute_download(
         progress_cb,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_builder_sanitizes_fields_and_enforces_ipc_payload_budget() {
+        let video_info = json!({
+            "title": "X".repeat(700),
+            "duration": -5.0,
+            "uploader": "U".repeat(600),
+            "formats": [{
+                "format_id": "251",
+                "ext": "webm_extremely_long_extension_name_over_32_chars",
+                "resolution": "audio only",
+                "filesize": 12345,
+                "filesize_approx": 67890.5,
+                "fps": -1.0,
+                "tbr": 128.5,
+                "vcodec": "none",
+                "acodec": "opus",
+                "container": "webm_dash"
+            }]
+        });
+        let probe = build_probe_result_from_ytdlp_json(
+            "https://www.youtube.com/watch?v=test123",
+            &video_info,
+            40,
+            128,
+        );
+        assert_eq!(probe["title"].as_str().unwrap().chars().count(), 512);
+        assert!(probe["duration"].is_null());
+        assert_eq!(probe["uploader"].as_str().unwrap().chars().count(), 512);
+        let fmt = &probe["formats"].as_array().unwrap()[0];
+        assert_eq!(fmt["ext"].as_str().unwrap().chars().count(), 32);
+        assert_eq!(fmt["filesize"], 12345);
+        assert_eq!(fmt["filesize_approx"], 67890);
+        assert!(fmt["fps"].is_null());
+        assert_eq!(fmt["tbr"], 128.5);
+
+        // Large 128-entry playlist with long titles must be trimmed below MAX_PROBE_JSON_BYTES.
+        let big_entries: Vec<Value> = (0..128)
+            .map(|i| {
+                json!({
+                    "id": format!("vid-{i}"),
+                    "title": format!("Item {i} {}", "A".repeat(450)),
+                    "duration": 180.0,
+                    "thumbnail": format!("https://i.ytimg.com/vi/vid{i}/maxresdefault.jpg?pad={}", "z".repeat(200)),
+                    "url": format!("https://www.youtube.com/watch?v=vid{i}")
+                })
+            })
+            .collect();
+        let playlist_info = json!({
+            "_type": "playlist",
+            "title": "Huge Playlist",
+            "entries": big_entries
+        });
+        let pl_probe = build_probe_result_from_ytdlp_json(
+            "https://www.youtube.com/playlist?list=PLbig",
+            &playlist_info,
+            40,
+            128,
+        );
+        let encoded_len = serde_json::to_vec(&pl_probe).unwrap().len();
+        assert!(
+            encoded_len <= MAX_PROBE_JSON_BYTES,
+            "playlist probe exceeded IPC payload budget: {encoded_len} bytes"
+        );
+        assert_eq!(pl_probe["is_playlist"], true);
+        assert_eq!(pl_probe["entry_count"], 128);
+        assert_eq!(pl_probe["entries_truncated"], true);
+        assert!(pl_probe["entries"].as_array().unwrap().len() < 128);
+    }
 }

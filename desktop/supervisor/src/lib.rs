@@ -31,7 +31,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use windows::PipeListener as Listener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::Duration;
 
 pub fn strip_windows_verbatim_prefix(raw: &str) -> Cow<'_, str> {
@@ -355,6 +355,13 @@ impl Owner {
     pub fn stop_handle(&self) -> Arc<AtomicBool> { self.stop.clone() }
 
     pub fn run(mut self, notify: impl Fn(UiEvent) + Send + Sync + 'static) {
+        const MAX_CONCURRENT_IPC_WORKERS: usize = 32;
+        struct WorkerPermit(Arc<AtomicUsize>);
+        impl Drop for WorkerPermit {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let notify = Arc::new(notify);
         {
             let notify_engine = Arc::clone(&notify);
@@ -362,13 +369,14 @@ impl Owner {
                 notify_engine(UiEvent::EngineChanged(topic));
             }));
         }
-        let mut external_active = false;
+        let external_active = Arc::new(AtomicBool::new(false));
+        let in_flight_workers = Arc::new(AtomicUsize::new(0));
         let mut last_external_push = std::time::Instant::now();
         while !self.stop.load(Ordering::Acquire) {
             self.engine.tick(&self.config);
             if !self.engine.is_embedded()
                 && self.engine.state == "ready"
-                && external_active
+                && external_active.load(Ordering::Acquire)
                 && last_external_push.elapsed() >= Duration::from_millis(650)
             {
                 last_external_push = std::time::Instant::now();
@@ -391,13 +399,97 @@ impl Owner {
                             notify(UiEvent::EngineChanged("handshake"));
                         }
                         let handshake_ts = self.last_browser_handshake;
-                        let with_handshake = |mut data: serde_json::Value| {
+                        let with_handshake = move |mut data: serde_json::Value| {
                             if let Some(obj) = data.as_object_mut() {
                                 obj.insert("last_browser_handshake".into(), serde_json::json!(handshake_ts));
                             }
                             data
                         };
-                        let response = if let Err(code) = request.validate(false) {
+
+                        // Offload concurrent runtime requests (probes.create, v1.request, status,
+                        // fixture.download, update.check) onto bounded worker threads so a slow
+                        // YouTube probe NEVER blocks desktop status polls or other browser tabs.
+                        let is_valid = request.validate(false);
+                        let can_offload = is_valid.is_ok()
+                            && ((request.op == "v1.request"
+                                && self.engine.state == "ready"
+                                && self.engine.supports_protocol(1))
+                                || (request.op == "status" && self.engine.state == "ready")
+                                || (request.op == "fixture.download" && self.engine.state == "ready")
+                                || request.op == "update.check");
+
+                        if can_offload {
+                            let prev = in_flight_workers.fetch_add(1, Ordering::AcqRel);
+                            if prev < MAX_CONCURRENT_IPC_WORKERS {
+                                let permit = WorkerPermit(Arc::clone(&in_flight_workers));
+                                let client = self.engine.client(&self.config.data_dir);
+                                let data_dir = self.config.data_dir.clone();
+                                let engine_path = self.config.engine.clone();
+                                let notify_worker = Arc::clone(&notify);
+                                let ext_active = Arc::clone(&external_active);
+                                let spawn_res = std::thread::Builder::new()
+                                    .name("vidgrab-ipc-worker".to_owned())
+                                    .spawn(move || {
+                                        let _permit = permit;
+                                        let response = if request.op == "update.check" {
+                                            let url = request.params.get("url").and_then(serde_json::Value::as_str);
+                                            let channel = request.params.get("channel").and_then(serde_json::Value::as_str);
+                                            let snap = updates::check_for_updates(&data_dir, &engine_path, url, channel);
+                                            protocol::success(&request, snap)
+                                        } else if let Some(client) = client {
+                                            match client.request(&request.op, &request.params) {
+                                                Ok(data) => {
+                                                    if request.op == "status" {
+                                                        if let Some(active) = data.get("downloads_active").and_then(serde_json::Value::as_bool) {
+                                                            ext_active.store(active, Ordering::Release);
+                                                        }
+                                                    } else if request.op == "v1.request" && !client.is_embedded {
+                                                        if let Some(op_name) = request.params.get("operation").and_then(serde_json::Value::as_str) {
+                                                            match op_name {
+                                                                "downloads.enqueue" | "downloads.action" | "downloads.authenticate" | "downloads.clear_history" => {
+                                                                    if op_name == "downloads.enqueue" {
+                                                                        ext_active.store(true, Ordering::Release);
+                                                                    }
+                                                                    notify_worker(UiEvent::EngineChanged("downloads"));
+                                                                }
+                                                                "settings.patch" => {
+                                                                    notify_worker(UiEvent::EngineChanged("settings"));
+                                                                }
+                                                                _ => {}
+                                                            }
+                                                        }
+                                                    }
+                                                    protocol::success(
+                                                        &request,
+                                                        if request.op == "status" { with_handshake(data) } else { data },
+                                                    )
+                                                }
+                                                Err(_) => protocol::failure(Some(&request.id), "ENGINE_UNAVAILABLE"),
+                                            }
+                                        } else {
+                                            protocol::failure(Some(&request.id), "ENGINE_UNAVAILABLE")
+                                        };
+                                        let _ = connection.set_write_timeout(Some(Duration::from_secs(2)));
+                                        if let Err(error) = protocol::write_message(&mut connection, &response) {
+                                            eprintln!("Companion IPC worker write failed: {error}");
+                                        }
+                                    });
+                                if spawn_res.is_ok() {
+                                    return Ok(());
+                                }
+                                // If spawning failed, `permit` dropped inside closure is not reached
+                                // because spawn failed before moving closure; permit was already moved
+                                // into closure and dropped with it on Err.
+                                return Ok(());
+                            } else {
+                                in_flight_workers.fetch_sub(1, Ordering::AcqRel);
+                                let resp = protocol::failure(Some(&request.id), "ENGINE_UNAVAILABLE");
+                                connection.set_write_timeout(Some(Duration::from_secs(2)))?;
+                                return protocol::write_message(&mut connection, &resp);
+                            }
+                        }
+
+                        let response = if let Err(code) = is_valid {
                             protocol::failure(Some(&request.id), code)
                         } else if request.op == "quit" {
                             self.stop.store(true, Ordering::Release);
@@ -422,11 +514,6 @@ impl Owner {
                         } else if request.op == "update.status" {
                             let state = updates::load_update_state(&self.config.data_dir);
                             protocol::success(&request, updates::status_snapshot(&self.config.data_dir, &state))
-                        } else if request.op == "update.check" {
-                            let url = request.params.get("url").and_then(serde_json::Value::as_str);
-                            let channel = request.params.get("channel").and_then(serde_json::Value::as_str);
-                            let snap = updates::check_for_updates(&self.config.data_dir, &self.config.engine, url, channel);
-                            protocol::success(&request, snap)
                         } else if request.op == "update.apply" {
                             let url = request.params.get("url").and_then(serde_json::Value::as_str);
                             let channel = request.params.get("channel").and_then(serde_json::Value::as_str);
@@ -532,23 +619,7 @@ impl Owner {
                                 Ok(data) => {
                                     if request.op == "status" {
                                         if let Some(active) = data.get("downloads_active").and_then(serde_json::Value::as_bool) {
-                                            external_active = active;
-                                        }
-                                    } else if request.op == "v1.request" && !self.engine.is_embedded() {
-                                        if let Some(op_name) = request.params.get("operation").and_then(serde_json::Value::as_str) {
-                                            match op_name {
-                                                "downloads.enqueue" | "downloads.action" | "downloads.authenticate" | "downloads.clear_history" => {
-                                                    if op_name == "downloads.enqueue" {
-                                                        external_active = true;
-                                                        last_external_push = std::time::Instant::now();
-                                                    }
-                                                    notify(UiEvent::EngineChanged("downloads"));
-                                                }
-                                                "settings.patch" => {
-                                                    notify(UiEvent::EngineChanged("settings"));
-                                                }
-                                                _ => {}
-                                            }
+                                            external_active.store(active, Ordering::Release);
                                         }
                                     }
                                     protocol::success(&request, if request.op == "status" { with_handshake(data) } else { data })
@@ -565,6 +636,7 @@ impl Owner {
                 Err(error) => { eprintln!("Companion listener failed: {error}"); break; }
             }
         }
+        self.engine.stop_cleanly();
         self.engine = Engine::new(); // Drop and reap the owned group before releasing the lock.
         #[cfg(unix)]
         let _ = fs::remove_file(self.config.socket_path());
@@ -690,12 +762,229 @@ mod tests {
         assert!(features.iter().any(|f| f == "engine.rust"));
         assert!(features.iter().any(|f| f == "auth.custom_headers"));
 
+        // Verify typed v1 errors stay schema-valid and preserve their exact code (NOT ENGINE_UNAVAILABLE).
+        let missing_req = protocol::Request {
+            spike_version: 1,
+            id: "v1-missing".into(),
+            op: "v1.request".into(),
+            params: serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "v1-missing",
+                "operation": "downloads.get",
+                "params": {"job_id": "nonexistent-job-id"}
+            }).as_object().unwrap().clone(),
+        };
+        let missing_resp = transport::call(&config, &missing_req).unwrap();
+        assert_eq!(missing_resp["ok"], true);
+        assert_eq!(missing_resp["data"]["ok"], false);
+        assert_eq!(missing_resp["data"]["error"]["code"], "NOT_FOUND");
+        assert!(contract::validate_response(&missing_resp["data"]));
+
         stop.store(true, Ordering::Release);
         handle.join().unwrap();
         let recorded = events.lock().unwrap();
         assert!(recorded.contains(&UiEvent::EngineChanged("status")), "Expected status push event: {recorded:?}");
         assert!(recorded.contains(&UiEvent::EngineChanged("handshake")), "Expected handshake push event: {recorded:?}");
         assert!(recorded.contains(&UiEvent::Stopped));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_probe_does_not_block_concurrent_status_or_corrupt_typed_http_errors() {
+        let base = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let root = base.join(format!("vg-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let download_dir = root.join("downloads");
+        fs::create_dir_all(&download_dir).unwrap();
+
+        // Spawn a tiny mock external engine whose probes.create takes 700ms while status and
+        // typed HTTP 404 NOT_FOUND responses return immediately.
+        let mock_engine = root.join("mock-engine.py");
+        fs::write(
+            &mock_engine,
+            r#"#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys, time
+
+bootstrap = json.loads(sys.stdin.readline())
+token = bootstrap["token"]
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.headers.get("Authorization") != f"Bearer {token}":
+            return self._send(401, {"error": "unauthorized"})
+        if self.path == "/health":
+            return self._send(200, {"ok": True})
+        if self.path == "/spike/status":
+            return self._send(200, {"jobs": 0, "downloads_active": False})
+        return self._send(404, {"error": "not found"})
+    def do_POST(self):
+        if self.headers.get("Authorization") != f"Bearer {token}":
+            return self._send(401, {"error": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length))
+        rid = req.get("request_id", "r")
+        op = req.get("operation", "")
+        if op == "capabilities.get":
+            return self._send(200, {
+                "protocol_version": 1, "request_id": rid, "ok": True,
+                "data": {
+                    "protocol_min": 1, "protocol_max": 1,
+                    "max_message_bytes": 65536, "max_payload_bytes": 64512,
+                    "fixture_only": False, "instance_id": "mock-inst",
+                    "paired_loopback": False, "features": ["probes.fresh"],
+                    "component_versions": {"engine": "mock-1.0"}
+                }
+            })
+        if op == "probes.create":
+            time.sleep(0.75)
+            return self._send(200, {
+                "protocol_version": 1, "request_id": rid, "ok": True,
+                "data": {
+                    "probe_id": "mock-probe-1",
+                    "url": req["params"]["url"],
+                    "title": "Slow YouTube Video",
+                    "thumbnail": None, "duration": 120.0, "uploader": "Mock",
+                    "is_playlist": False, "entries": None, "formats": [],
+                    "subtitles": None, "format_count": 0, "entry_count": 0,
+                    "formats_truncated": False, "entries_truncated": False
+                }
+            })
+        if op == "downloads.get":
+            return self._send(404, {
+                "protocol_version": 1, "request_id": rid, "ok": False,
+                "error": {
+                    "code": "NOT_FOUND", "message": "Download not found",
+                    "retryable": False, "retry_at": None,
+                    "request_id": rid, "provenance": "engine", "details": {}
+                }
+            })
+        return self._send(400, {
+            "protocol_version": 1, "request_id": rid, "ok": False,
+            "error": {
+                "code": "UNSUPPORTED_OPERATION", "message": "unsupported",
+                "retryable": False, "retry_at": None,
+                "request_id": rid, "provenance": "local", "details": {}
+            }
+        })
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(json.dumps({"spike_version": 1, "port": server.server_address[1], "pid": os.getpid(), "components": {}}), flush=True)
+server.serve_forever()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_engine, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = Config {
+            app: root.join("vidgrab-desktop"),
+            engine: mock_engine,
+            data_dir: data_dir.clone(),
+            download_dir,
+            chrome_origin: installation::CHROME_ORIGIN.into(),
+            firefox_id: installation::FIREFOX_ID.into(),
+        };
+        let owner = Owner::start(config.clone()).unwrap().expect("owner acquired");
+        let stop = owner.stop_handle();
+        let owner_thread = std::thread::spawn(move || owner.run(|_| {}));
+
+        let mut ready = false;
+        for _ in 0..80 {
+            let req = protocol::Request {
+                spike_version: 1,
+                id: "wait-ready".into(),
+                op: "status".into(),
+                params: Default::default(),
+            };
+            if let Ok(resp) = transport::call(&config, &req) {
+                if resp["data"]["state"] == "ready" {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready, "Mock external engine should reach ready state");
+
+        // Launch a 750ms probe on a background client thread.
+        let probe_cfg = config.clone();
+        let probe_thread = std::thread::spawn(move || {
+            let probe_req = protocol::Request {
+                spike_version: 1,
+                id: "slow-probe".into(),
+                op: "v1.request".into(),
+                params: serde_json::json!({
+                    "protocol_version": 1,
+                    "request_id": "slow-probe",
+                    "operation": "probes.create",
+                    "params": {"url": "https://example.com/slow-video"}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            };
+            transport::call(&probe_cfg, &probe_req).unwrap()
+        });
+
+        // Give the probe time to enter the engine, then issue status + typed error concurrently.
+        std::thread::sleep(Duration::from_millis(100));
+        let status_started = std::time::Instant::now();
+        let status_req = protocol::Request {
+            spike_version: 1,
+            id: "fast-status".into(),
+            op: "status".into(),
+            params: Default::default(),
+        };
+        let status_resp = transport::call(&config, &status_req).unwrap();
+        let status_elapsed = status_started.elapsed();
+        assert_eq!(status_resp["ok"], true);
+        assert_eq!(status_resp["data"]["state"], "ready");
+        assert!(
+            status_elapsed < Duration::from_millis(450),
+            "status request was head-of-line blocked by slow probe ({status_elapsed:?})"
+        );
+
+        let err_req = protocol::Request {
+            spike_version: 1,
+            id: "typed-404".into(),
+            op: "v1.request".into(),
+            params: serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "typed-404",
+                "operation": "downloads.get",
+                "params": {"job_id": "does-not-exist"}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let err_resp = transport::call(&config, &err_req).unwrap();
+        assert_eq!(err_resp["ok"], true);
+        assert_eq!(err_resp["data"]["ok"], false);
+        assert_eq!(err_resp["data"]["error"]["code"], "NOT_FOUND");
+
+        let probe_resp = probe_thread.join().unwrap();
+        assert_eq!(probe_resp["ok"], true);
+        assert_eq!(probe_resp["data"]["ok"], true);
+        assert_eq!(probe_resp["data"]["data"]["title"], "Slow YouTube Video");
+
+        stop.store(true, Ordering::Release);
+        owner_thread.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -17,6 +17,30 @@ struct Bootstrap {
     download_dir: PathBuf,
 }
 
+fn http_status_for_v1_reply(reply: &Value) -> (u16, &'static str) {
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return (200, "OK");
+    }
+    match reply.pointer("/error/code").and_then(Value::as_str).unwrap_or("") {
+        "BAD_REQUEST" | "UNSUPPORTED_OPERATION" | "UNSUPPORTED_OPTION" | "APP_INCOMPATIBLE" => {
+            (400, "Bad Request")
+        }
+        "UNAUTHORIZED" | "AUTH_REQUIRED" | "AUTH_CONTEXT_EXPIRED" | "AUTH_CONTEXT_SCOPE"
+        | "BROWSER_CONTEXT_REQUIRED" | "BROWSER_CONTEXT_EXPIRED" => (401, "Unauthorized"),
+        "ORIGIN_REJECTED" => (403, "Forbidden"),
+        "NOT_FOUND" => (404, "Not Found"),
+        "REVISION_CONFLICT" | "IDEMPOTENCY_CONFLICT" | "STATE_CONFLICT" | "PROBE_EXPIRED"
+        | "PROBE_CONTEXT_SCOPE" | "RECEIPT_EXPIRED" => (409, "Conflict"),
+        "MESSAGE_TOO_LARGE" => (413, "Payload Too Large"),
+        "UNSUPPORTED_MEDIA" | "FORMAT_UNAVAILABLE" => (422, "Unprocessable Entity"),
+        "RATE_LIMITED" | "CAPACITY_EXCEEDED" | "REQUEST_BUDGET_EXHAUSTED" => (429, "Too Many Requests"),
+        "HTTP_ERROR" | "NETWORK_ERROR" => (502, "Bad Gateway"),
+        "ENGINE_UNAVAILABLE" | "APP_UNAVAILABLE" | "APP_MISSING" | "BROWSER_DISCONNECTED"
+        | "BROWSER_CONNECTION_UNAVAILABLE" => (503, "Service Unavailable"),
+        _ => (500, "Internal Server Error"),
+    }
+}
+
 async fn write_http_json(stream: &mut tokio::net::TcpStream, status: u16, reason: &str, body: &Value) {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let header = format!(
@@ -121,7 +145,8 @@ async fn handle_http_client(
                 }
             };
             let reply = core.dispatch(&req_val).await;
-            write_http_json(&mut stream, 200, "OK", &reply).await;
+            let (status_code, reason) = http_status_for_v1_reply(&reply);
+            write_http_json(&mut stream, status_code, reason, &reply).await;
         }
         _ => {
             write_http_json(&mut stream, 404, "Not Found", &json!({"error": "not found"})).await;
@@ -313,4 +338,40 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_v1_replies_to_matching_http_status_codes() {
+        assert_eq!(http_status_for_v1_reply(&json!({"ok": true})).0, 200);
+        for (code, expected) in [
+            ("BAD_REQUEST", 400),
+            ("UNSUPPORTED_OPERATION", 400),
+            ("AUTH_REQUIRED", 401),
+            ("ORIGIN_REJECTED", 403),
+            ("NOT_FOUND", 404),
+            ("STATE_CONFLICT", 409),
+            ("PROBE_EXPIRED", 409),
+            ("MESSAGE_TOO_LARGE", 413),
+            ("UNSUPPORTED_MEDIA", 422),
+            ("FORMAT_UNAVAILABLE", 422),
+            ("RATE_LIMITED", 429),
+            ("NETWORK_ERROR", 502),
+            ("ENGINE_UNAVAILABLE", 503),
+            ("INTERNAL_ERROR", 500),
+        ] {
+            let reply = json!({
+                "ok": false,
+                "error": { "code": code }
+            });
+            assert_eq!(
+                http_status_for_v1_reply(&reply).0,
+                expected,
+                "unexpected status for {code}"
+            );
+        }
+    }
 }

@@ -49,18 +49,62 @@ fn ok_response(request_id: &str, data: Value) -> Value {
     })
 }
 
+fn normalize_v1_error_code(code: &str) -> &'static str {
+    match code {
+        "BAD_REQUEST" => "BAD_REQUEST",
+        "APP_INCOMPATIBLE" => "APP_INCOMPATIBLE",
+        "UNAUTHORIZED" => "UNAUTHORIZED",
+        "ORIGIN_REJECTED" => "ORIGIN_REJECTED",
+        "UNSUPPORTED_OPERATION" => "UNSUPPORTED_OPERATION",
+        "UNSUPPORTED_OPTION" => "UNSUPPORTED_OPTION",
+        "ENGINE_UNAVAILABLE" | "COMPONENT_MISSING" => "ENGINE_UNAVAILABLE",
+        "APP_MISSING" => "APP_MISSING",
+        "APP_UNAVAILABLE" => "APP_UNAVAILABLE",
+        "BROWSER_DISCONNECTED" => "BROWSER_DISCONNECTED",
+        "BROWSER_CONNECTION_UNAVAILABLE" => "BROWSER_CONNECTION_UNAVAILABLE",
+        "REQUEST_OUTCOME_UNKNOWN" => "REQUEST_OUTCOME_UNKNOWN",
+        "REVISION_CONFLICT" => "REVISION_CONFLICT",
+        "IDEMPOTENCY_CONFLICT" => "IDEMPOTENCY_CONFLICT",
+        "RECEIPT_EXPIRED" => "RECEIPT_EXPIRED",
+        "CAPACITY_EXCEEDED" => "CAPACITY_EXCEEDED",
+        "MESSAGE_TOO_LARGE" => "MESSAGE_TOO_LARGE",
+        "AUTH_REQUIRED" => "AUTH_REQUIRED",
+        "RATE_LIMITED" | "ADMISSION_LIMITED" => "RATE_LIMITED",
+        "UNSUPPORTED_MEDIA" | "DRM_PROTECTED" | "PLAYLIST_UNSUPPORTED" => "UNSUPPORTED_MEDIA",
+        "AUTH_CONTEXT_EXPIRED" => "AUTH_CONTEXT_EXPIRED",
+        "AUTH_CONTEXT_SCOPE" => "AUTH_CONTEXT_SCOPE",
+        "STATE_CONFLICT" | "CANCELLED" => "STATE_CONFLICT",
+        "NOT_FOUND" => "NOT_FOUND",
+        "REQUEST_BUDGET_EXHAUSTED" => "REQUEST_BUDGET_EXHAUSTED",
+        "NETWORK_ERROR" => "NETWORK_ERROR",
+        "HTTP_ERROR" => "HTTP_ERROR",
+        "PROBE_EXPIRED" => "PROBE_EXPIRED",
+        "PROBE_CONTEXT_SCOPE" => "PROBE_CONTEXT_SCOPE",
+        "FORMAT_UNAVAILABLE" => "FORMAT_UNAVAILABLE",
+        "BROWSER_CONTEXT_EXPIRED" => "BROWSER_CONTEXT_EXPIRED",
+        "BROWSER_CONTEXT_REQUIRED" => "BROWSER_CONTEXT_REQUIRED",
+        _ => "INTERNAL_ERROR",
+    }
+}
+
 fn err_response(request_id: Option<&str>, code: &str, message: &str, provenance: &str, details: Value) -> Value {
+    let valid_code = normalize_v1_error_code(code);
+    let valid_prov = match provenance {
+        "local" | "engine" | "upstream" => provenance,
+        _ => "engine",
+    };
+    let safe_message: String = message.chars().take(512).collect();
     json!({
         "protocol_version": 1,
         "request_id": request_id,
         "ok": false,
         "error": {
-            "code": code,
-            "message": message,
-            "retryable": matches!(code, "RATE_LIMITED" | "NETWORK_ERROR" | "CAPACITY_EXCEEDED"),
+            "code": valid_code,
+            "message": safe_message,
+            "retryable": matches!(valid_code, "RATE_LIMITED" | "NETWORK_ERROR" | "CAPACITY_EXCEEDED" | "ENGINE_UNAVAILABLE"),
             "retry_at": null,
             "request_id": request_id,
-            "provenance": provenance,
+            "provenance": valid_prov,
             "details": details,
         }
     })
@@ -963,5 +1007,28 @@ impl ControlCore {
                 json!({}),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_internal_error_codes_to_protocol_v1_enum() {
+        assert_eq!(normalize_v1_error_code("NOT_FOUND"), "NOT_FOUND");
+        assert_eq!(normalize_v1_error_code("AUTH_REQUIRED"), "AUTH_REQUIRED");
+        assert_eq!(normalize_v1_error_code("COMPONENT_MISSING"), "ENGINE_UNAVAILABLE");
+        assert_eq!(normalize_v1_error_code("DRM_PROTECTED"), "UNSUPPORTED_MEDIA");
+        assert_eq!(normalize_v1_error_code("PLAYLIST_UNSUPPORTED"), "UNSUPPORTED_MEDIA");
+        assert_eq!(normalize_v1_error_code("CANCELLED"), "STATE_CONFLICT");
+        assert_eq!(normalize_v1_error_code("ADMISSION_LIMITED"), "RATE_LIMITED");
+        assert_eq!(normalize_v1_error_code("UNKNOWN_SOMETHING"), "INTERNAL_ERROR");
+
+        let reply = err_response(Some("req-1"), "COMPONENT_MISSING", "missing", "invalid", json!({}));
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"]["code"], "ENGINE_UNAVAILABLE");
+        assert_eq!(reply["error"]["provenance"], "engine");
+        assert_eq!(reply["error"]["retryable"], true);
     }
 }

@@ -21,9 +21,72 @@ use crate::linux_process::OwnedProcess;
 #[cfg(windows)]
 use crate::windows::process::OwnedProcess;
 
+#[derive(Clone)]
+pub(crate) enum EngineBackend {
+    Embedded(Arc<vidgrab_engine::RustEngine>),
+    External { port: u16, token: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct EngineClient {
+    pub backend: EngineBackend,
+    pub base_snapshot: Value,
+    pub is_embedded: bool,
+}
+
+impl EngineClient {
+    pub fn request(&self, operation: &str, params: &serde_json::Map<String, Value>) -> io::Result<Value> {
+        match &self.backend {
+            EngineBackend::Embedded(rust_engine) => match operation {
+                "status" => {
+                    let mut snapshot = self.base_snapshot.clone();
+                    let response = rust_engine.spike_status();
+                    snapshot["jobs"] = response["jobs"].clone();
+                    snapshot["downloads_active"] = response["downloads_active"].clone();
+                    Ok(snapshot)
+                }
+                "v1.request" => Ok(rust_engine.dispatch_v1(&Value::Object(params.clone()))),
+                _ => Err(io::Error::other("Unsupported engine operation")),
+            },
+            EngineBackend::External { port, token } => match operation {
+                "status" => {
+                    let mut snapshot = self.base_snapshot.clone();
+                    let response = transport::engine_request(*port, token, "GET", "/spike/status", None)?;
+                    snapshot["jobs"] = response["jobs"].clone();
+                    snapshot["downloads_active"] = response["downloads_active"].clone();
+                    Ok(snapshot)
+                }
+                "fixture.download" => transport::engine_request(
+                    *port,
+                    token,
+                    "POST",
+                    "/spike/fixture",
+                    Some(Value::Object(params.clone())),
+                ),
+                "v1.request" => {
+                    let timeout = if params.get("operation").and_then(Value::as_str) == Some("probes.create") {
+                        transport::PROBE_ENGINE_READ_TIMEOUT
+                    } else {
+                        transport::DEFAULT_ENGINE_READ_TIMEOUT
+                    };
+                    transport::engine_request_with_timeout(
+                        *port,
+                        token,
+                        "POST",
+                        "/v1/requests",
+                        Some(Value::Object(params.clone())),
+                        timeout,
+                    )
+                }
+                _ => Err(io::Error::other("Unsupported engine operation")),
+            },
+        }
+    }
+}
+
 pub(crate) struct Engine {
     process: Option<OwnedProcess>,
-    embedded: Option<vidgrab_engine::RustEngine>,
+    embedded: Option<Arc<vidgrab_engine::RustEngine>>,
     token: String,
     port: u16,
     pub generation: u8,
@@ -125,7 +188,7 @@ impl Engine {
             }
             self.components = engine.components_json();
             self.protocol_range = Some((1, 1));
-            self.embedded = Some(engine);
+            self.embedded = Some(Arc::new(engine));
             self.process = None;
             self.next_restart = None;
             self.state = "ready";
@@ -280,39 +343,33 @@ impl Engine {
         self.protocol_range.is_some_and(|(minimum, maximum)| (minimum..=maximum).contains(&version))
     }
 
-    pub fn request(&self, operation: &str, params: &serde_json::Map<String, Value>, data_dir: &std::path::Path) -> io::Result<Value> {
-        if self.state != "ready" { return Err(io::Error::other("Engine is not ready")); }
+    pub fn client(&self, data_dir: &std::path::Path) -> Option<EngineClient> {
+        if self.state != "ready" {
+            return None;
+        }
+        let base_snapshot = self.snapshot(data_dir);
         if let Some(ref rust_engine) = self.embedded {
-            return match operation {
-                "status" => {
-                    let mut snapshot = self.snapshot(data_dir);
-                    let response = rust_engine.spike_status();
-                    snapshot["jobs"] = response["jobs"].clone();
-                    snapshot["downloads_active"] = response["downloads_active"].clone();
-                    Ok(snapshot)
-                }
-                "v1.request" => Ok(rust_engine.dispatch_v1(&Value::Object(params.clone()))),
-                _ => Err(io::Error::other("Unsupported engine operation")),
-            };
+            Some(EngineClient {
+                backend: EngineBackend::Embedded(Arc::clone(rust_engine)),
+                base_snapshot,
+                is_embedded: true,
+            })
+        } else {
+            Some(EngineClient {
+                backend: EngineBackend::External {
+                    port: self.port,
+                    token: self.token.clone(),
+                },
+                base_snapshot,
+                is_embedded: false,
+            })
         }
-        match operation {
-            "status" => {
-                let mut snapshot = self.snapshot(data_dir);
-                let response = transport::engine_request(self.port, &self.token, "GET", "/spike/status", None)?;
-                snapshot["jobs"] = response["jobs"].clone();
-                snapshot["downloads_active"] = response["downloads_active"].clone();
-                Ok(snapshot)
-            }
-            "fixture.download" => transport::engine_request(self.port, &self.token, "POST", "/spike/fixture", Some(Value::Object(params.clone()))),
-            "v1.request" => {
-                let timeout = if params.get("operation").and_then(Value::as_str) == Some("probes.create") {
-                    transport::PROBE_ENGINE_READ_TIMEOUT
-                } else {
-                    transport::DEFAULT_ENGINE_READ_TIMEOUT
-                };
-                transport::engine_request_with_timeout(self.port, &self.token, "POST", "/v1/requests", Some(Value::Object(params.clone())), timeout)
-            }
-            _ => Err(io::Error::other("Unsupported engine operation")),
-        }
+    }
+
+    pub fn request(&self, operation: &str, params: &serde_json::Map<String, Value>, data_dir: &std::path::Path) -> io::Result<Value> {
+        let Some(client) = self.client(data_dir) else {
+            return Err(io::Error::other("Engine is not ready"));
+        };
+        client.request(operation, params)
     }
 }

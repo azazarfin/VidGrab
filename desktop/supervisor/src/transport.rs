@@ -40,13 +40,13 @@ pub fn same_user(stream: &UnixStream) -> io::Result<bool> {
     Ok(uid == unsafe { libc::geteuid() })
 }
 
-pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(4);
+pub const DEFAULT_IPC_READ_TIMEOUT: Duration = Duration::from_secs(8);
 pub const RESTART_IPC_READ_TIMEOUT: Duration = Duration::from_secs(20);
-pub const PROBE_IPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PROBE_IPC_READ_TIMEOUT: Duration = Duration::from_secs(45);
 pub const UPDATE_IPC_READ_TIMEOUT: Duration = Duration::from_secs(45);
 pub const UPDATE_APPLY_IPC_READ_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_ENGINE_READ_TIMEOUT: Duration = Duration::from_secs(2);
-pub const PROBE_ENGINE_READ_TIMEOUT: Duration = Duration::from_secs(25);
+pub const DEFAULT_ENGINE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PROBE_ENGINE_READ_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub fn call(config: &Config, request: &protocol::Request) -> io::Result<Value> {
     call_socket(&config.socket_path(), request)
