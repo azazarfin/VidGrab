@@ -1307,11 +1307,11 @@ mod tests {
     #[test]
     fn rollback_restores_previous_bundle_and_records_redacted_notice() {
         let dir = temp_dir("rollback");
-        let bad_bundle = updates_dir(&dir).join("bundles/v0.2.0-bad");
+        let bad_bundle = updates_dir(&dir).join("bundles/v9.9.0-bad");
         fs::create_dir_all(&bad_bundle).unwrap();
         let mut state = UpdateState::default();
         state.active_bundle = Some(InstalledBundle {
-            version: "0.2.0".to_owned(),
+            version: "9.9.0".to_owned(),
             engine_path: bad_bundle.join(engine_executable_name()),
             bundle_dir: bad_bundle.clone(),
             sha256: "a".repeat(64),
@@ -1328,7 +1328,8 @@ mod tests {
         assert!(rolled.active_bundle.is_none());
         assert!(!rolled.unverified_activation);
         let notice = rolled.rollback_notice.unwrap();
-        assert!(notice.contains("v0.2.0") && notice.contains("v0.1.0"));
+        let expected_builtin = format!("v{APP_VERSION}");
+        assert!(notice.contains("v9.9.0") && notice.contains(&expected_builtin), "unexpected notice: {notice}");
         assert!(!notice.contains("example.com") && !notice.contains("secret"));
         assert!(!bad_bundle.exists());
         let _ = fs::remove_dir_all(&dir);

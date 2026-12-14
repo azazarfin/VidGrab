@@ -50,8 +50,9 @@ class ComponentPackagingTests(OfflineTestCase):
         self.assertEqual(raw_crx[:4], b"Cr24")
         self.assertEqual(struct.unpack("<I", raw_crx[4:8])[0], 3)
         crx_info = json.loads(crx_info_path.read_text(encoding="utf-8"))
+        chrome_manifest = json.loads((tauri / "resources" / "extension" / "chromium" / "manifest.json").read_text(encoding="utf-8"))
         self.assertRegex(crx_info["extension_id"], r"^[a-p]{32}$")
-        self.assertEqual(crx_info["version"], "1.0.0")
+        self.assertEqual(crx_info["version"], chrome_manifest["version"])
         native = tauri / "binaries" / "vidgrab-native-host-x86_64-unknown-linux-gnu"
         self.assertEqual(native.read_bytes(), b"native-host")
         if os.name != "nt":

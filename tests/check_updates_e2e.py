@@ -291,6 +291,7 @@ class SignedUpdatesE2ETests(unittest.TestCase):
             env=env,
         )
         self._wait_ready()
+        self.base_version = self._ipc_call("update.status")["data"]["app_version"]
 
     def _ipc_call(self, op: str, params: dict | None = None, req_id: str | None = None) -> dict:
         rid = req_id or f"req-{uuid4().hex[:8]}"
@@ -420,14 +421,14 @@ class SignedUpdatesE2ETests(unittest.TestCase):
     def test_failed_staging_removes_unpack_and_bundle_trees(self):
         for options in ({"drop_notice": True}, {"mode": "fail_self_check"}):
             with self.subTest(options=options):
-                url, _ = self._build_bundle_and_manifest("0.2.0", **options)
+                url, _ = self._build_bundle_and_manifest("99.1.0", **options)
                 result = self._ipc_call("update.apply", {"url": url})
                 self.assertFalse(result["ok"])
                 self.assertEqual(result["error"]["code"], "UPDATE_INVALID")
                 self._assert_no_failed_staging_trees()
 
         # Refuse a partial extraction after creating its destination tree.
-        url, raw = self._build_bundle_and_manifest("0.2.0")
+        url, raw = self._build_bundle_and_manifest("99.1.0")
         manifest = json.loads(raw)
         from urllib.parse import urlsplit
         bundle_path = urlsplit(manifest["url"]).path
@@ -443,7 +444,7 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         self._assert_no_failed_staging_trees()
 
         # Make the atomic pending-state publication fail after a valid self-check.
-        url, _ = self._build_bundle_and_manifest("0.2.0")
+        url, _ = self._build_bundle_and_manifest("99.1.0")
         state_file = self.data_dir / "updates" / "state.json"
         state_file.mkdir()
         try:
@@ -456,19 +457,19 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         self.assertEqual(self._ipc_call("status")["data"]["state"], "ready")
 
     def test_failed_activation_restores_ready_before_apply_returns(self):
-        url, _ = self._build_bundle_and_manifest("0.2.0")
+        url, _ = self._build_bundle_and_manifest("99.1.0")
         self.assertTrue(self._ipc_call("update.apply", {"url": url})["ok"])
-        bad_url, _ = self._build_bundle_and_manifest("0.2.1", mode="fail_startup")
+        bad_url, _ = self._build_bundle_and_manifest("99.1.1", mode="fail_startup")
         failed = self._ipc_call("update.apply", {"url": bad_url})
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["error"]["code"], "UPDATE_FAILED")
         restored = self._ipc_call("status")["data"]
         self.assertEqual(restored["state"], "ready", restored)
-        self.assertEqual(restored["engine_bundle_version"], "0.2.0")
+        self.assertEqual(restored["engine_bundle_version"], "99.1.0")
         self.assertEqual(restored["engine_generation"], 1)
         status = self._ipc_call("update.status")["data"]
-        self.assertIn("v0.2.1", status["rollback_notice"])
-        self.assertIn("v0.2.0", status["rollback_notice"])
+        self.assertIn("v99.1.1", status["rollback_notice"])
+        self.assertIn("v99.1.0", status["rollback_notice"])
 
     def test_full_signed_update_backup_idle_gating_and_auto_rollback_lifecycle(self):
         # 1. Offline update check does not fail local controls
@@ -488,8 +489,8 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         self.assertEqual(patched["values"]["max_concurrent"], 6)
 
         # 2. Invalid signature rejected
-        valid_v020_url, valid_v020_bytes = self._build_bundle_and_manifest("0.2.0", compress=False, notes_override="v0.2.0 test")
-        tampered = json.loads(valid_v020_bytes)
+        valid_v1_url, valid_v1_bytes = self._build_bundle_and_manifest("99.1.0", compress=False, notes_override="v99.1.0 test")
+        tampered = json.loads(valid_v1_bytes)
         sig = list(tampered["signature"])
         sig[0] = "f" if sig[0] != "f" else "0"
         tampered["signature"] = "".join(sig)
@@ -503,20 +504,20 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         self.assertEqual(bad_sig_apply["error"]["code"], "UPDATE_INVALID")
 
         # 3. Protocol mismatch rejected
-        proto_bad_url, _ = self._build_bundle_and_manifest("0.2.0", protocol_min=2, protocol_max=3)
+        proto_bad_url, _ = self._build_bundle_and_manifest("99.1.0", protocol_min=2, protocol_max=3)
         proto_bad = self._ipc_call("update.apply", {"url": proto_bad_url})
         self.assertFalse(proto_bad["ok"])
         self.assertEqual(proto_bad["error"]["code"], "UPDATE_INVALID")
         self.assertIn("protocol", proto_bad["error"]["message"].lower())
 
         # 4. Missing required notice rejected
-        missing_notice_url, _ = self._build_bundle_and_manifest("0.2.0", drop_notice=True)
+        missing_notice_url, _ = self._build_bundle_and_manifest("99.1.0", drop_notice=True)
         notice_bad = self._ipc_call("update.apply", {"url": missing_notice_url})
         self.assertFalse(notice_bad["ok"])
         self.assertEqual(notice_bad["error"]["code"], "UPDATE_INVALID")
 
-        # 5. Bad --self-check binary rejected at staging time without stopping v0.1.0
-        bad_selfcheck_url, _ = self._build_bundle_and_manifest("0.2.0", mode="fail_self_check")
+        # 5. Bad --self-check binary rejected at staging time without stopping built-in bundle
+        bad_selfcheck_url, _ = self._build_bundle_and_manifest("99.1.0", mode="fail_self_check")
         bad_sc = self._ipc_call("update.apply", {"url": bad_selfcheck_url})
         self.assertFalse(bad_sc["ok"])
         self.assertEqual(bad_sc["error"]["code"], "UPDATE_INVALID")
@@ -535,49 +536,49 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         )
         job_id = enq["data"]["job_id"]
         job_rev = enq["data"].get("revision", 1)
-        gated = self._ipc_call("update.apply", {"url": valid_v020_url})
+        gated = self._ipc_call("update.apply", {"url": valid_v1_url})
         self.assertFalse(gated["ok"])
         self.assertEqual(gated["error"]["code"], "DOWNLOADS_ACTIVE")
         self._v1("downloads.action", {"job_id": job_id, "expected_revision": job_rev, "action": "cancel"}, mutation=True)
 
-        # 7. Valid check + signed upgrade 0.1.0 -> 0.2.0 (.tar)
-        chk_v020 = self._ipc_call("update.check", {"url": valid_v020_url})
-        self.assertTrue(chk_v020["ok"])
-        self.assertEqual(chk_v020["data"]["last_check"]["status"], "update_available")
-        self.assertEqual(chk_v020["data"]["last_check"]["available_version"], "0.2.0")
+        # 7. Valid check + signed upgrade built-in -> 99.1.0 (.tar)
+        chk_v1 = self._ipc_call("update.check", {"url": valid_v1_url})
+        self.assertTrue(chk_v1["ok"])
+        self.assertEqual(chk_v1["data"]["last_check"]["status"], "update_available")
+        self.assertEqual(chk_v1["data"]["last_check"]["available_version"], "99.1.0")
 
-        up_020 = self._ipc_call("update.apply", {"url": valid_v020_url})
-        self.assertTrue(up_020["ok"], up_020)
-        self.assertEqual(up_020["data"]["engine_bundle_version"], "0.2.0")
-        self.assertEqual(up_020["data"]["previous_version"], "0.1.0")
-        self.assertTrue(up_020["data"]["rollback_available"])
-        self.assertEqual(up_020["data"]["backups_count"], 1)
+        up_v1 = self._ipc_call("update.apply", {"url": valid_v1_url})
+        self.assertTrue(up_v1["ok"], up_v1)
+        self.assertEqual(up_v1["data"]["engine_bundle_version"], "99.1.0")
+        self.assertEqual(up_v1["data"]["previous_version"], self.base_version)
+        self.assertTrue(up_v1["data"]["rollback_available"])
+        self.assertEqual(up_v1["data"]["backups_count"], 1)
         applied_status = self._ipc_call("update.status")["data"]
         self.assertEqual(applied_status["last_check"]["status"], "up_to_date")
-        self.assertEqual(applied_status["last_check"]["available_version"], "0.2.0")
+        self.assertEqual(applied_status["last_check"]["available_version"], "99.1.0")
         self.assertIsNone(applied_status["last_check"]["message"])
         self.assertEqual(self._v1("settings.get")["data"]["values"]["max_concurrent"], 6)
-        self.assertIn("0.2.0:", self.invocations_log.read_text(encoding="utf-8"))
+        self.assertIn("99.1.0:", self.invocations_log.read_text(encoding="utf-8"))
 
-        # 8. Valid signed upgrades 0.2.0 -> 0.3.0 (.tar.gz via engine --unpack-update) & 0.3.0 -> 0.4.0 (.tar) -> 0.5.0 (.tar)
-        url_030, _ = self._build_bundle_and_manifest("0.3.0", compress=True)
-        up_030 = self._ipc_call("update.apply", {"url": url_030})
-        self.assertTrue(up_030["ok"], up_030)
-        self.assertEqual(up_030["data"]["engine_bundle_version"], "0.3.0")
-        self.assertEqual(up_030["data"]["backups_count"], 2)
+        # 8. Valid signed upgrades 99.1.0 -> 99.2.0 (.tar.gz via engine --unpack-update) & 99.2.0 -> 99.3.0 (.tar) -> 99.4.0 (.tar)
+        url_v2, _ = self._build_bundle_and_manifest("99.2.0", compress=True)
+        up_v2 = self._ipc_call("update.apply", {"url": url_v2})
+        self.assertTrue(up_v2["ok"], up_v2)
+        self.assertEqual(up_v2["data"]["engine_bundle_version"], "99.2.0")
+        self.assertEqual(up_v2["data"]["backups_count"], 2)
 
-        url_040, _ = self._build_bundle_and_manifest("0.4.0", compress=False)
-        up_040 = self._ipc_call("update.apply", {"url": url_040})
-        self.assertTrue(up_040["ok"], up_040)
-        self.assertEqual(up_040["data"]["engine_bundle_version"], "0.4.0")
-        self.assertEqual(up_040["data"]["backups_count"], 3)
+        url_v3, _ = self._build_bundle_and_manifest("99.3.0", compress=False)
+        up_v3 = self._ipc_call("update.apply", {"url": url_v3})
+        self.assertTrue(up_v3["ok"], up_v3)
+        self.assertEqual(up_v3["data"]["engine_bundle_version"], "99.3.0")
+        self.assertEqual(up_v3["data"]["backups_count"], 3)
 
-        url_050, _ = self._build_bundle_and_manifest("0.5.0", compress=False)
-        up_050 = self._ipc_call("update.apply", {"url": url_050})
-        self.assertTrue(up_050["ok"], up_050)
-        self.assertEqual(up_050["data"]["engine_bundle_version"], "0.5.0")
+        url_v4, _ = self._build_bundle_and_manifest("99.4.0", compress=False)
+        up_v4 = self._ipc_call("update.apply", {"url": url_v4})
+        self.assertTrue(up_v4["ok"], up_v4)
+        self.assertEqual(up_v4["data"]["engine_bundle_version"], "99.4.0")
         # Bounded backup retention capped at 3
-        self.assertEqual(up_050["data"]["backups_count"], 3)
+        self.assertEqual(up_v4["data"]["backups_count"], 3)
         backup_dirs = [p for p in (self.data_dir / "backups").iterdir() if p.is_dir()]
         self.assertEqual(len(backup_dirs), 3)
         for bdir in backup_dirs:
@@ -587,15 +588,15 @@ class SignedUpdatesE2ETests(unittest.TestCase):
                 actual = hashlib.sha256((bdir / entry["name"]).read_bytes()).hexdigest()
                 self.assertEqual(actual, entry["sha256"])
 
-        # 9. Manual rollback 0.5.0 -> 0.4.0
+        # 9. Manual rollback 99.4.0 -> 99.3.0
         rb = self._ipc_call("update.rollback")
         self.assertTrue(rb["ok"], rb)
-        self.assertEqual(rb["data"]["engine_bundle_version"], "0.4.0")
-        self.assertIn("0.5.0", rb["data"]["rollback_notice"])
-        self.assertIn("0.4.0", rb["data"]["rollback_notice"])
+        self.assertEqual(rb["data"]["engine_bundle_version"], "99.3.0")
+        self.assertIn("99.4.0", rb["data"]["rollback_notice"])
+        self.assertIn("99.3.0", rb["data"]["rollback_notice"])
 
-        # 10. Broken startup 0.4.1 passes --self-check but exits 1 on startup -> auto-rollback to 0.4.0
-        bad_startup_url, _ = self._build_bundle_and_manifest("0.4.1", mode="fail_startup")
+        # 10. Broken startup 99.3.1 passes --self-check but exits 1 on startup -> auto-rollback to 99.3.0
+        bad_startup_url, _ = self._build_bundle_and_manifest("99.3.1", mode="fail_startup")
         failed = self._ipc_call("update.apply", {"url": bad_startup_url})
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["error"]["code"], "UPDATE_FAILED")
@@ -603,11 +604,11 @@ class SignedUpdatesE2ETests(unittest.TestCase):
         # The restored process must be ready when apply returns, before any backoff tick.
         restored = self._ipc_call("status")["data"]
         self.assertEqual(restored["state"], "ready", restored)
-        self.assertEqual(restored["engine_bundle_version"], "0.4.0")
+        self.assertEqual(restored["engine_bundle_version"], "99.3.0")
         status = self._ipc_call("update.status")["data"]
-        self.assertEqual(status["engine_bundle_version"], "0.4.0")
-        self.assertIn("0.4.1", status["rollback_notice"])
-        self.assertIn("0.4.0", status["rollback_notice"])
+        self.assertEqual(status["engine_bundle_version"], "99.3.0")
+        self.assertIn("99.3.1", status["rollback_notice"])
+        self.assertIn("99.3.0", status["rollback_notice"])
         self.assertNotIn("supersecret_engine_token", status["rollback_notice"])
         self.assertNotIn("Bearer ", status["rollback_notice"])
 
