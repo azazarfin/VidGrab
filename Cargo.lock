@@ -4101,7 +4101,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vidgrab-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "gio",
  "gtk",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "vidgrab-engine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes",
  "cbc",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "vidgrab-native-host"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libc",
  "serde_json",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "vidgrab-supervisor"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
