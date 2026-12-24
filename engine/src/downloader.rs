@@ -4,7 +4,10 @@ use crate::auth::AuthContext;
 use crate::components::MediaTools;
 use crate::dash::{download_dash_stream, is_dash_url, mpd_to_probe_formats, parse_mpd};
 use crate::db::SettingsValues;
-use crate::hls::{download_hls_stream, parse_m3u8, ParsedPlaylist};
+use crate::hls::{
+    download_hls_stream, infer_hls_quality_hint, parse_m3u8, try_discover_parent_master,
+    HlsVariant, ParsedPlaylist,
+};
 use crate::playlist::{parse_json_playlist, parse_m3u_playlist};
 use crate::sanitizer::allocate_output_path;
 use futures_util::StreamExt;
@@ -153,6 +156,50 @@ fn infer_title_and_ext(url: &str, content_type: Option<&str>, content_dispositio
     (stem, ext.to_owned())
 }
 
+fn split_hls_codecs(codecs: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(raw) = codecs.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let mut video = Vec::new();
+    let mut audio = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = part.to_ascii_lowercase();
+        if lower.starts_with("mp4a")
+            || lower.starts_with("opus")
+            || lower.starts_with("ac-3")
+            || lower.starts_with("ec-3")
+            || lower.starts_with("flac")
+            || lower.starts_with("vorbis")
+            || lower.starts_with("mp3")
+        {
+            audio.push(part);
+        } else {
+            video.push(part);
+        }
+    }
+    let vcodec = (!video.is_empty()).then(|| video.join(","));
+    let acodec = (!audio.is_empty()).then(|| audio.join(","));
+    (vcodec, acodec)
+}
+
+fn push_hls_variant_formats(variants: Vec<HlsVariant>, format_limit: usize, formats: &mut Vec<Value>) {
+    for v in variants.into_iter().take(format_limit) {
+        let (vcodec, acodec) = split_hls_codecs(v.codecs.as_deref());
+        formats.push(json!({
+            "format_id": v.format_id,
+            "ext": "mp4",
+            "resolution": v.resolution.unwrap_or_else(|| "HLS stream".to_owned()),
+            "filesize": null,
+            "filesize_approx": null,
+            "vcodec": vcodec,
+            "acodec": acodec,
+            "fps": v.fps,
+            "tbr": (v.bandwidth as f64) / 1000.0,
+            "container": "hls",
+        }));
+    }
+}
+
 /// Probe media formats using native Rust HTTP/HLS first, falling back to yt-dlp for extractor sites.
 pub async fn probe_media(
     client: &Client,
@@ -224,15 +271,17 @@ pub async fn probe_media(
             if let Some(ctx) = auth {
                 req = req.headers(ctx.build_headers_for_url(url));
             }
-            let body = req
+            let manifest_resp = req
                 .send()
                 .await
-                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?
+                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
+            let effective_url = manifest_resp.url().to_string();
+            let body = manifest_resp
                 .text()
                 .await
                 .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
             let (title, _) = infer_title_and_ext(url, content_type.as_deref(), content_disp.as_deref());
-            let parsed = parse_mpd(url, &body)?;
+            let parsed = parse_mpd(&effective_url, &body)?;
             let formats = mpd_to_probe_formats(&parsed, format_limit);
             let count = formats.len();
             return Ok(json!({
@@ -259,15 +308,17 @@ pub async fn probe_media(
             if let Some(ctx) = auth {
                 req = req.headers(ctx.build_headers_for_url(url));
             }
-            let body = req
+            let manifest_resp = req
                 .send()
                 .await
-                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?
+                .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
+            let effective_url = manifest_resp.url().to_string();
+            let body = manifest_resp
                 .text()
                 .await
                 .map_err(|e| DownloadError::permanent("NETWORK_ERROR", e.to_string()))?;
             let (title, _) = infer_title_and_ext(url, content_type.as_deref(), content_disp.as_deref());
-            if let Some(m3u_pl) = parse_m3u_playlist(url, &body) {
+            if let Some(m3u_pl) = parse_m3u_playlist(&effective_url, &body) {
                 let total_entries = m3u_pl.entries.len();
                 let entries: Vec<Value> = m3u_pl
                     .entries
@@ -300,40 +351,37 @@ pub async fn probe_media(
                     "entries_truncated": total_entries > entry_limit,
                 }));
             }
-            let parsed = parse_m3u8(url, &body)?;
+            let parsed = parse_m3u8(&effective_url, &body)?;
             let mut formats = Vec::new();
             let mut duration: Option<f64> = None;
             match parsed {
                 ParsedPlaylist::Master { variants } => {
-                    for v in variants.into_iter().take(format_limit) {
-                        formats.push(json!({
-                            "format_id": v.format_id,
-                            "ext": "mp4",
-                            "resolution": v.resolution.unwrap_or_else(|| "HLS stream".to_owned()),
-                            "filesize": null,
-                            "filesize_approx": null,
-                            "vcodec": v.codecs,
-                            "acodec": null,
-                            "fps": v.fps,
-                            "tbr": (v.bandwidth as f64) / 1000.0,
-                            "container": "hls",
-                        }));
-                    }
+                    push_hls_variant_formats(variants, format_limit, &mut formats);
                 }
                 ParsedPlaylist::Media { total_duration, .. } => {
                     duration = Some(total_duration);
-                    formats.push(json!({
-                        "format_id": "hls-native",
-                        "ext": "mp4",
-                        "resolution": "HLS stream",
-                        "filesize": null,
-                        "filesize_approx": null,
-                        "vcodec": null,
-                        "acodec": null,
-                        "fps": null,
-                        "tbr": null,
-                        "container": "hls",
-                    }));
+                    let never_cancelled = AtomicBool::new(false);
+                    if let Some(parent_variants) =
+                        try_discover_parent_master(client, &effective_url, auth, &never_cancelled).await
+                    {
+                        push_hls_variant_formats(parent_variants, format_limit, &mut formats);
+                    } else {
+                        let resolution_label = infer_hls_quality_hint(&effective_url)
+                            .map(|q| format!("{q} (HLS single variant)"))
+                            .unwrap_or_else(|| "HLS stream".to_owned());
+                        formats.push(json!({
+                            "format_id": "hls-native",
+                            "ext": "mp4",
+                            "resolution": resolution_label,
+                            "filesize": null,
+                            "filesize_approx": null,
+                            "vcodec": null,
+                            "acodec": null,
+                            "fps": null,
+                            "tbr": null,
+                            "container": "hls",
+                        }));
+                    }
                 }
             }
             let count = formats.len();
@@ -496,7 +544,7 @@ async fn probe_with_ytdlp(
     entry_limit: usize,
 ) -> Result<Value, DownloadError> {
     let cookie_file = write_temp_cookie_file(auth, temp_dir).await;
-    let mut cmd = tokio::process::Command::new(ytdlp);
+    let mut cmd = tools.build_ytdlp_command(ytdlp);
     cmd.kill_on_drop(true);
     cmd.args([
         "--dump-single-json",
@@ -1281,7 +1329,7 @@ async fn download_with_ytdlp(
         output_dir.join(&settings.filename_template)
     };
 
-    let mut cmd = tokio::process::Command::new(ytdlp);
+    let mut cmd = tools.build_ytdlp_command(ytdlp);
     cmd.kill_on_drop(true);
     cmd.args(ytdlp_base_download_args())
         .arg("-o")
@@ -1573,7 +1621,7 @@ pub async fn execute_download(
         return download_hls_stream(
             client,
             url,
-            if format_id.starts_with("hls-") { Some(format_id) } else { None },
+            if format_id.is_empty() { None } else { Some(format_id) },
             auth,
             &output_dir,
             temp_dir,
@@ -1637,7 +1685,7 @@ pub async fn execute_download(
         return download_hls_stream(
             client,
             url,
-            if format_id.starts_with("hls-") { Some(format_id) } else { None },
+            if format_id.is_empty() { None } else { Some(format_id) },
             auth,
             &output_dir,
             temp_dir,

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VidGrab</string>
+    <string name="share_action_label">Download with VidGrab</string>
+    <string name="nav_browser">Browser</string>
+    <string name="nav_queue">Active</string>
+    <string name="nav_history">History</string>
+    <string name="nav_tools">Tools</string>
+    <string name="omnibox_hint">Search or type URL</string>
+</resources>

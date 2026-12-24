@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="vidgrab_downloads" path="vidgrab/downloads/" />
+    <external-path name="external_downloads" path="Download/VidGrab/" />
+    <cache-path name="vidgrab_cache" path="." />
+</paths>

@@ -184,7 +184,15 @@ pub fn parse_json_playlist(base_url: &str, text: &str) -> Option<ExpandedPlaylis
 /// Parse a non-HLS M3U / plain-text multi-URL playlist natively in Rust.
 pub fn parse_m3u_playlist(base_url: &str, text: &str) -> Option<ExpandedPlaylist> {
     // Do NOT misclassify an HLS media/master stream as a multi-item playlist.
-    if text.contains("#EXT-X-TARGETDURATION") || text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-MEDIA-SEQUENCE") {
+    if text.contains("#EXT-X-TARGETDURATION")
+        || text.contains("#EXT-X-STREAM-INF")
+        || text.contains("#EXT-X-MEDIA-SEQUENCE")
+        || text.contains("#EXT-X-ENDLIST")
+        || text.contains("#EXT-X-VERSION")
+        || text.contains("#EXT-X-PLAYLIST-TYPE")
+        || text.contains("#EXT-X-KEY")
+        || text.contains("#EXT-X-MAP")
+    {
         return None;
     }
     let base = Url::parse(base_url).ok()?;
@@ -272,7 +280,7 @@ async fn expand_with_ytdlp(
         None
     };
 
-    let mut cmd = tokio::process::Command::new(ytdlp);
+    let mut cmd = tools.build_ytdlp_command(ytdlp);
     cmd.args([
         "--dump-single-json",
         "--flat-playlist",

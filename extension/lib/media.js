@@ -128,6 +128,108 @@
       browser_context: scope.browser_context || null };
   }
 
+  function hlsStreamInfo(rawUrl) {
+    const parsed = httpUrl(rawUrl);
+    if (!parsed) return null;
+    const rawPath = parsed.pathname || '/';
+    const segs = rawPath.split('/').filter(Boolean);
+    const fileName = segs.at(-1) || '';
+    const lowerFile = fileName.toLowerCase();
+    const stem = lowerFile.replace(/\.m3u8?$/iu, '');
+    const parentSeg = segs.length >= 2 ? segs[segs.length - 2].toLowerCase() : '';
+    const dirPath = rawPath.slice(0, rawPath.lastIndexOf('/') + 1);
+
+    // Search deepest segments first for explicit resolution/quality tokens (e.g. 360p, 720p, 1280x720).
+    let height = null;
+    let qualityLabel = null;
+    const inspectParts = segs.slice(-3).reverse();
+    for (const part of inspectParts) {
+      const pMatch = /(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240|144)p(?:$|[^a-z0-9])/iu.exec(part);
+      if (pMatch) {
+        height = Number(pMatch[1]);
+        qualityLabel = height + 'p';
+        break;
+      }
+      const dimMatch = /(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:$|[^0-9])/iu.exec(part);
+      if (dimMatch) {
+        const w = Number(dimMatch[1]);
+        const h = Number(dimMatch[2]);
+        if (w >= 160 && w <= 7680 && h >= 90 && h <= 4320) {
+          height = h;
+          qualityLabel = h + 'p';
+          break;
+        }
+      }
+      if (/(?:^|[^a-z0-9])(?:4k|uhd)(?:$|[^a-z0-9])/iu.test(part)) {
+        height = 2160;
+        qualityLabel = '2160p';
+        break;
+      }
+    }
+
+    const isSubtitle = /(?:^|[_-])(?:sub|subs|subtitle|subtitles|caption|captions|vtt|webvtt|cc)(?:$|[_-])/iu.test(stem)
+      || /(?:^|[_-])(?:sub|subs|subtitle|subtitles|caption|captions|vtt|webvtt)(?:$|[_-])/iu.test(parentSeg);
+    const isMasterName = /^(?:master|manifest|main|playlist|index|hls|m3u8)(?:[_-](?:master|manifest|main))?$/iu.test(stem);
+    const isAudio = !isSubtitle && !isMasterName && (
+      /(?:^|[_-])(?:audio|aac|mp4a|opus|sound)(?:$|[_-])/iu.test(stem)
+      || /^(?:audio|aac|mp4a|opus|audio[_-].*)$/iu.test(parentSeg)
+    );
+    const isVariantName = /^(?:video|chunklist(?:[_-].*)?|prog_index|media(?:[_-].*)?|level(?:[_-].*)?|stream[_-]\d+|index[_-]\d+|playlist[_-]\d+|tracks?[_-].*|rendition[_-].*|av[_-]\d+|v\d+)$/iu.test(stem);
+    const isVariantParent = /^(?:video|low|med|medium|high|sd|hd|fhd|uhd|v\d+|level[_-]?\d+|stream[_-]?\d+|track[_-]?\d+|bitrate[_-]?\d+|\d{3,4}k)$/iu.test(parentSeg);
+
+    let role = 'unknown';
+    if (isSubtitle) role = 'subtitle';
+    else if (isAudio) role = 'audio';
+    else if (qualityLabel || isVariantName || isVariantParent) role = 'variant';
+    else if (isMasterName) role = 'master';
+
+    const shortPath = segs.length >= 2 && (role === 'variant' || role === 'audio' || role === 'subtitle')
+      ? segs.slice(-2).join('/')
+      : (fileName || rawPath);
+
+    return {
+      origin: parsed.origin,
+      pathname: rawPath,
+      dirPath,
+      fileName,
+      shortPath,
+      role,
+      height,
+      qualityLabel,
+    };
+  }
+
+  function sameCandidateScope(left, right) {
+    if ((left.frame_url || null) !== (right.frame_url || null)) return false;
+    const leftFrame = left.browser_context?.frame_id ?? null;
+    const rightFrame = right.browser_context?.frame_id ?? null;
+    return leftFrame === rightFrame;
+  }
+
+  function isRedundantHlsChild(childInfo, parentInfo) {
+    if (!childInfo || !parentInfo || childInfo.origin !== parentInfo.origin) return false;
+    if (childInfo.pathname === parentInfo.pathname) return false;
+    if (['variant', 'audio', 'subtitle'].includes(parentInfo.role)) return false;
+
+    // Case 1: Child variant lives in a subdirectory beneath the parent master playlist's directory
+    // (e.g. /m/<uuid>/master.m3u8 owns /m/<uuid>/360p/video.m3u8 and /m/<uuid>/720p/video.m3u8).
+    if (childInfo.pathname.startsWith(parentInfo.dirPath) && childInfo.dirPath.length > parentInfo.dirPath.length) {
+      if (childInfo.role === 'master') return false;
+      if (parentInfo.dirPath !== '/' || ['variant', 'audio', 'subtitle'].includes(childInfo.role)) {
+        return true;
+      }
+    }
+
+    // Case 2: Child variant lives in the exact same directory alongside a master playlist
+    // (e.g. /vod/master.m3u8 owns /vod/360p.m3u8, /vod/video.m3u8, /vod/chunklist_b400000.m3u8).
+    if (childInfo.dirPath === parentInfo.dirPath && parentInfo.role === 'master'
+        && ['variant', 'audio', 'subtitle'].includes(childInfo.role)) {
+      return true;
+    }
+
+    return false;
+  }
+
   function deduplicate(candidates) {
     const merged = new Map();
     for (const item of candidates) {
@@ -144,23 +246,29 @@
       } else if (merged.size < MAX_CANDIDATES) merged.set(item.media_url, item);
     }
 
-    const list = [...merged.values()];
+    let list = [...merged.values()];
     const pageUrls = new Set();
     const pageYtIds = new Set();
+    const streamScopes = [];
     for (const item of list) {
       if (item.source === 'page' && !item.browser_local) {
         pageUrls.add(item.url);
         const ytid = youtubeVideoId(item.url);
         if (ytid) pageYtIds.add(ytid);
       }
+      if (!item.browser_local && (item.kind === 'hls' || item.kind === 'dash')) {
+        streamScopes.push(item);
+      }
     }
 
-    if (pageUrls.size === 0 && pageYtIds.size === 0) return list;
-
-    return list.filter(item => {
+    list = list.filter(item => {
       if (item.source === 'page') return true;
-      // Drop redundant MSE blob: stream duplicates when the canonical media page URL is already present.
-      if (item.browser_local && pageUrls.has(item.url)) return false;
+      // Drop redundant MSE blob: stream duplicates when the canonical media page URL
+      // or an observed HLS/DASH manifest is already present in the same frame scope.
+      if (item.browser_local) {
+        if (pageUrls.has(item.url)) return false;
+        if (streamScopes.some(stream => sameCandidateScope(item, stream))) return false;
+      }
       // Drop redundant og:video / embed aliases pointing to the exact same YouTube video ID.
       if (item.source === 'metadata') {
         const ytid = youtubeVideoId(item.media_url);
@@ -168,7 +276,33 @@
       }
       return true;
     });
+
+    // Collapse child HLS rendition/audio/subtitle sub-playlists under their observed parent master playlist.
+    const hlsEntries = list
+      .filter(item => item.kind === 'hls' && !item.browser_local)
+      .map(item => ({ item, info: hlsStreamInfo(item.media_url) }))
+      .filter(entry => entry.info !== null);
+
+    if (hlsEntries.length > 1) {
+      const dropped = new Set();
+      for (const child of hlsEntries) {
+        for (const parent of hlsEntries) {
+          if (child.item === parent.item) continue;
+          if (!sameCandidateScope(child.item, parent.item)) continue;
+          if (isRedundantHlsChild(child.info, parent.info)) {
+            if (child.item.has_auth_headers) parent.item.has_auth_headers = true;
+            dropped.add(child.item);
+            break;
+          }
+        }
+      }
+      if (dropped.size > 0) {
+        list = list.filter(item => !dropped.has(item));
+      }
+    }
+
+    return list;
   }
 
-  global.vidGrabMedia = { MAX_CANDIDATES, httpUrl, resolve, contentType, kind, mediaHint, referrerPolicy, referrer, knownPage, youtubeVideoId, cleanTitle, candidate, deduplicate };
+  global.vidGrabMedia = { MAX_CANDIDATES, httpUrl, resolve, contentType, kind, mediaHint, referrerPolicy, referrer, knownPage, youtubeVideoId, cleanTitle, hlsStreamInfo, candidate, deduplicate };
 })(globalThis);

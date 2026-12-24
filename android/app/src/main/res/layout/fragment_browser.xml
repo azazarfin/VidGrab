@@ -1,0 +1,564 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/chrome_bg">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <!-- Authentic Chrome Mobile Omnibox Toolbar -->
+        <LinearLayout
+            android:id="@+id/ll_chrome_toolbar"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:background="@color/chrome_toolbar"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="6dp">
+
+            <ImageButton
+                android:id="@+id/btn_browser_home"
+                android:layout_width="36dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Home"
+                android:padding="7dp"
+                android:src="@drawable/ic_home_24" />
+
+            <!-- Chrome Rounded Pill Omnibox -->
+            <LinearLayout
+                android:id="@+id/ll_omnibox_pill"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginHorizontal="4dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_omnibox_pill"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="10dp"
+                android:paddingEnd="6dp">
+
+                <ImageView
+                    android:id="@+id/iv_omnibox_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="Site info"
+                    android:src="@drawable/ic_search_24" />
+
+                <EditText
+                    android:id="@+id/et_browser_url"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@android:color/transparent"
+                    android:ellipsize="end"
+                    android:hint="@string/omnibox_hint"
+                    android:imeOptions="actionGo"
+                    android:inputType="textUri|textNoSuggestions"
+                    android:maxLines="1"
+                    android:selectAllOnFocus="true"
+                    android:singleLine="true"
+                    android:textColor="@color/chrome_text_primary"
+                    android:textColorHint="@color/chrome_text_muted"
+                    android:textSize="14sp" />
+
+                <ImageButton
+                    android:id="@+id/btn_omnibox_clear"
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Clear"
+                    android:padding="5dp"
+                    android:src="@drawable/ic_close_24"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- Pinned VidGrab Downloader Extension Toolbar Icon + Micro Badge -->
+            <FrameLayout
+                android:id="@+id/fl_ext_toolbar_btn"
+                android:layout_width="38dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:contentDescription="VidGrab Downloader Extension"
+                android:focusable="true">
+
+                <ImageView
+                    android:id="@+id/iv_ext_toolbar_icon"
+                    android:layout_width="21dp"
+                    android:layout_height="21dp"
+                    android:layout_gravity="center"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_extension_24" />
+
+                <TextView
+                    android:id="@+id/tv_ext_toolbar_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="15dp"
+                    android:layout_gravity="top|end"
+                    android:layout_marginTop="4dp"
+                    android:layout_marginEnd="2dp"
+                    android:background="@drawable/bg_ext_badge_pill"
+                    android:fontFeatureSettings="tnum"
+                    android:gravity="center"
+                    android:minWidth="15dp"
+                    android:paddingHorizontal="4dp"
+                    android:textColor="@color/vg_bg_rail"
+                    android:textSize="9sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- Chrome Tab Switcher Count Square -->
+            <FrameLayout
+                android:id="@+id/fl_browser_tabs_btn"
+                android:layout_width="36dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:contentDescription="Switch or close tabs"
+                android:focusable="true">
+
+                <TextView
+                    android:id="@+id/btn_browser_tabs"
+                    android:layout_width="22dp"
+                    android:layout_height="22dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_chrome_tab_square"
+                    android:fontFeatureSettings="tnum"
+                    android:gravity="center"
+                    android:text="1"
+                    android:textColor="@color/chrome_text_primary"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
+
+            <!-- Chrome 3-Dot Overflow Menu -->
+            <ImageButton
+                android:id="@+id/btn_browser_menu"
+                android:layout_width="34dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="More options"
+                android:src="@drawable/ic_more_24" />
+        </LinearLayout>
+
+        <!-- Chrome 2dp Top Loading Progress Bar -->
+        <ProgressBar
+            android:id="@+id/pb_browser_load"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="2dp"
+            android:max="100"
+            android:progressBackgroundTint="@android:color/transparent"
+            android:progressTint="@color/chrome_blue"
+            android:visibility="gone" />
+
+        <!-- Chrome Find-in-Page Bar (collapsible) -->
+        <LinearLayout
+            android:id="@+id/ll_find_bar"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:background="@color/chrome_toolbar"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:visibility="gone">
+
+            <EditText
+                android:id="@+id/et_find_query"
+                android:layout_width="0dp"
+                android:layout_height="34dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_omnibox_pill"
+                android:hint="Find in page"
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingHorizontal="12dp"
+                android:singleLine="true"
+                android:textColor="@color/chrome_text_primary"
+                android:textColorHint="@color/chrome_text_muted"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tv_find_count"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="8dp"
+                android:fontFeatureSettings="tnum"
+                android:text="0/0"
+                android:textColor="@color/chrome_text_muted"
+                android:textSize="12sp" />
+
+            <ImageButton
+                android:id="@+id/btn_find_prev"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Previous match"
+                android:src="@drawable/ic_chevron_up_24" />
+
+            <ImageButton
+                android:id="@+id/btn_find_next"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Next match"
+                android:src="@drawable/ic_chevron_down_24" />
+
+            <ImageButton
+                android:id="@+id/btn_find_close"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Close find"
+                android:src="@drawable/ic_close_24" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/chrome_divider" />
+
+        <!-- Browser Stage -->
+        <FrameLayout
+            android:id="@+id/fl_browser_stage"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <!-- Live Chromium WebView wrapped in Chrome-style Pull-to-Refresh -->
+            <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+                android:id="@+id/srl_webview_refresh"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone">
+
+                <FrameLayout
+                    android:id="@+id/browser_webview_container"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+            </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+            <!-- Authentic Chrome Dark New Tab Page (NTP) -->
+            <ScrollView
+                android:id="@+id/browser_home_panel"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@color/chrome_bg"
+                android:fillViewport="true">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="20dp"
+                    android:paddingTop="44dp"
+                    android:paddingBottom="24dp">
+
+                    <!-- Incognito Notice (only visible on Incognito NTP) -->
+                    <LinearLayout
+                        android:id="@+id/ll_ntp_incognito_banner"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="20dp"
+                        android:background="@drawable/bg_chrome_menu"
+                        android:gravity="center_horizontal"
+                        android:orientation="vertical"
+                        android:padding="18dp"
+                        android:visibility="gone">
+
+                        <ImageView
+                            android:layout_width="36dp"
+                            android:layout_height="36dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_incognito_24" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="You've gone Incognito"
+                            android:textColor="@color/chrome_text_primary"
+                            android:textSize="18sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:gravity="center"
+                            android:text="Pages you visit in this tab won't be saved to browsing history. Downloads and bookmarks you save are kept."
+                            android:textColor="@color/chrome_text_muted"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <!-- Clean Chrome-style Wordmark -->
+                    <LinearLayout
+                        android:id="@+id/ll_ntp_brand"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="sans-serif-medium"
+                            android:letterSpacing="-0.02"
+                            android:text="VidGrab"
+                            android:textColor="@color/chrome_text_primary"
+                            android:textSize="32sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <!-- Chrome NTP Search Bar Pill -->
+                    <LinearLayout
+                        android:id="@+id/ll_ntp_search_pill"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="24dp"
+                        android:background="@drawable/bg_ntp_search_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="18dp">
+
+                        <ImageView
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_search_24" />
+
+                        <TextView
+                            android:id="@+id/tv_ntp_search_hint"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="12dp"
+                            android:layout_weight="1"
+                            android:text="Search Google or type URL"
+                            android:textColor="@color/chrome_text_muted"
+                            android:textSize="15sp" />
+                    </LinearLayout>
+
+                    <!-- 4-Column Chrome Most-Visited Shortcut Tiles -->
+                    <GridLayout
+                        android:id="@+id/gl_ntp_shortcuts"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="26dp"
+                        android:alignmentMode="alignMargins"
+                        android:columnCount="4"
+                        android:useDefaultMargins="false" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="0dp"
+                        android:layout_weight="1" />
+
+                    <!-- Subtle, minimal VidGrab Extension status pill (simple trace of the extension) -->
+                    <LinearLayout
+                        android:id="@+id/ll_ntp_ext_strip"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginTop="28dp"
+                        android:background="@drawable/bg_ext_status_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="14dp">
+
+                        <ImageView
+                            android:layout_width="16dp"
+                            android:layout_height="16dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_extension_24" />
+
+                        <TextView
+                            android:id="@+id/tv_ntp_ext_status"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:text="VidGrab Extension active · Downloads"
+                            android:textColor="@color/chrome_text_primary"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </ScrollView>
+
+            <!-- Omnibox Autocomplete & Current-Page Quick Actions Dropdown -->
+            <LinearLayout
+                android:id="@+id/ll_omnibox_suggestions"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="#F51B1C1F"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- Quick bar for active page (Copy / Share / Paste & Go) -->
+                <LinearLayout
+                    android:id="@+id/ll_omnibox_quick_actions"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@color/chrome_toolbar"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="8dp">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_omni_paste_go"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Paste &amp; go"
+                        android:textAllCaps="false"
+                        android:textColor="@color/chrome_text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/chrome_omnibox"
+                        app:cornerRadius="17dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_omni_copy"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="8dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Copy URL"
+                        android:textAllCaps="false"
+                        android:textColor="@color/chrome_text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/chrome_omnibox"
+                        app:cornerRadius="17dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_omni_share"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="8dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Share"
+                        android:textAllCaps="false"
+                        android:textColor="@color/chrome_text_primary"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/chrome_omnibox"
+                        app:cornerRadius="17dp" />
+                </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:background="@color/chrome_divider" />
+
+                <ScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="0dp"
+                    android:layout_weight="1">
+
+                    <LinearLayout
+                        android:id="@+id/ll_omnibox_suggestion_rows"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingVertical="4dp" />
+                </ScrollView>
+            </LinearLayout>
+
+            <!-- Draggable, Edge-Snapping Translucent VidGrab Downloader Overlay Pill -->
+            <LinearLayout
+                android:id="@+id/ll_floating_overlay"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_gravity="bottom|end"
+                android:layout_marginEnd="12dp"
+                android:layout_marginBottom="20dp"
+                android:background="@drawable/bg_overlay_pill"
+                android:clickable="true"
+                android:contentDescription="VidGrab Detected Media Overlay"
+                android:elevation="6dp"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/iv_overlay_icon"
+                    android:layout_width="17dp"
+                    android:layout_height="17dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_download_24"
+                    app:tint="@color/vg_accent" />
+
+                <TextView
+                    android:id="@+id/tv_overlay_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:fontFeatureSettings="tnum"
+                    android:text="1"
+                    android:textColor="@color/vg_text_primary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <View
+                    android:id="@+id/v_overlay_auth_dot"
+                    android:layout_width="6dp"
+                    android:layout_height="6dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_auth_dot"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <!-- Slim Tucked Edge Handle (when user swipes floating overlay to edge) -->
+            <LinearLayout
+                android:id="@+id/ll_floating_dock"
+                android:layout_width="22dp"
+                android:layout_height="44dp"
+                android:layout_gravity="bottom|end"
+                android:layout_marginBottom="20dp"
+                android:background="@drawable/bg_overlay_dock"
+                android:clickable="true"
+                android:contentDescription="Expand VidGrab Overlay"
+                android:elevation="5dp"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_download_24"
+                    app:tint="@color/vg_accent" />
+            </LinearLayout>
+        </FrameLayout>
+    </LinearLayout>
+
+    <!-- Fullscreen HTML5 Video Overlay -->
+    <FrameLayout
+        android:id="@+id/browser_fullscreen_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:visibility="gone" />
+</FrameLayout>

@@ -812,4 +812,109 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(e.storage.detected_videos_0[0].media_url, ytWatch);
     assert.equal(e.storage.detected_videos_0[0].source, 'page');
   });
+
+  test(browser + ': HLS child variants and MSE blob collapse under observed master playlist and overlay selects master', async () => {
+    const coursePage = 'https://web.aparsclassroom.com/course/c1/subject/s1';
+    const master1 = 'https://frb26.cdn.aparsclassroom.bd/m/uuid-1/master.m3u8?exp=999&sig=s1';
+    const low1 = 'https://frb26.cdn.aparsclassroom.bd/m/uuid-1/360p/video.m3u8?exp=999&sig=s1';
+    const high1 = 'https://frb26.cdn.aparsclassroom.bd/m/uuid-1/720p/video.m3u8?exp=999&sig=s1';
+    const master2 = 'https://frb26.cdn.aparsclassroom.bd/m/uuid-2/master.m3u8?exp=999&sig=s2';
+    const blobUrl = 'blob:https://web.aparsclassroom.com/11111111-2222-3333-4444-555555555555';
+
+    const e = environment(browser, { requestObservationEnabled: true }, { tabUrl: coursePage, permissions: ['webRequest', 'webNavigation'] });
+    await e.context.vidGrabObservation.configure();
+    const observe = e.listeners['headers-received'][0];
+    const courseSender = { id: e.chrome.runtime.id, frameId: 0, documentId: 'document-0', url: coursePage,
+      tab: { id: 0, url: coursePage, cookieStoreId: 'firefox-container-2' } };
+
+    // 1. Page mounts MSE <video src="blob:...">, then hls.js loads master.m3u8 (even 304 cached), 360p/video.m3u8, 720p/video.m3u8.
+    await e.message(report(coursePage, [{ media_url: blobUrl, source: 'element', title: "Apar's Classroom" }], 1), courseSender);
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].browser_local, true);
+
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 304, type: 'xmlhttprequest', url: master1,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: low1,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: high1,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+
+    assert.equal(e.storage.detected_videos_0.length, 1, '360p, 720p child variants and MSE blob must collapse under master.m3u8');
+    assert.equal(e.storage.detected_videos_0[0].media_url, master1);
+
+    // 2. Clicking the floating overlay Select button on the MSE blob <video> hands off master.m3u8!
+    const selected = await e.message({ type: 'video_selected', frame_url: coursePage, media_url: blobUrl }, courseSender);
+    assert.equal(selected?.success, true);
+    assert.equal(e.storage.pendingVideoCandidate.media_url, master1);
+
+    // 3. A distinct second lecture master playlist in a different directory is preserved alongside the first (and preferred by overlay).
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: master2,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    assert.equal(e.storage.detected_videos_0.length, 2);
+    const selected2 = await e.message({ type: 'video_selected', frame_url: coursePage, media_url: blobUrl }, courseSender);
+    assert.equal(selected2?.success, true);
+    assert.equal(e.storage.pendingVideoCandidate.media_url, master2, 'Overlay should pick the most recently observed master playlist');
+
+    // 4. Revoking request observation cleanly restores the DOM blob: fallback.
+    e.engine.permissions = [];
+    await e.context.vidGrabObservation.configure();
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].media_url, blobUrl);
+  });
+
+  test(browser + ': HLS child variant observed before master still collapses once master arrives', async () => {
+    const coursePage = 'https://web.aparsclassroom.com/course/c1/subject/s1';
+    const master = 'https://frb26-r2.b-cdn.net/recordings/live-classes/abc/master.m3u8?token=t1';
+    const low = 'https://frb26-r2.b-cdn.net/recordings/live-classes/abc/360p/video.m3u8?token=t1';
+    const e = environment(browser, { requestObservationEnabled: true }, { tabUrl: coursePage, permissions: ['webRequest', 'webNavigation'] });
+    await e.context.vidGrabObservation.configure();
+    const observe = e.listeners['headers-received'][0];
+
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: low,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].media_url, low);
+
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: master,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    assert.equal(e.storage.detected_videos_0.length, 1);
+    assert.equal(e.storage.detected_videos_0[0].media_url, master);
+  });
+
+  test(browser + ': ownPage popup tab can prepare scoped auth for a non-active target_tab_id while content scripts cannot', async () => {
+    const coursePage = 'https://web.aparsclassroom.com/course/c1/subject/s1';
+    const master = 'https://frb26.cdn.aparsclassroom.bd/m/uuid-9/master.m3u8?exp=999&sig=s9';
+    const e = environment(browser, { requestObservationEnabled: true }, { tabUrl: coursePage, permissions: ['webRequest', 'webNavigation'] });
+    await e.context.vidGrabObservation.configure();
+    const observe = e.listeners['headers-received'][0];
+    await observe({ tabId: 0, frameId: 0, documentId: 'document-0', statusCode: 200, type: 'xmlhttprequest', url: master,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }] });
+    const candidateId = e.storage.detected_videos_0[0].id;
+
+    // Simulate the extension popup opened as a separate active tab (tab 99) while media is on tab 0.
+    e.chrome.tabs.query = (query, callback) => callback([{ id: 99, url: e.chrome.runtime.getURL('popup/popup.html?agent=1'), active: true }]);
+    e.chrome.tabs.get = (tabId, callback) => callback(tabId === 0 ? { id: 0, url: coursePage, cookieStoreId: 'firefox-container-2', incognito: false } : null);
+
+    // Without target_tab_id, active tab 99 has no candidate -> BROWSER_CONTEXT_EXPIRED.
+    await assert.rejects(
+      e.context.vidGrabAPI.prepareAuth(master, null, false, candidateId),
+      error => error.code === 'BROWSER_CONTEXT_EXPIRED',
+    );
+
+    // Content scripts still cannot invoke companion.context even with target_tab_id.
+    const denied = await e.message(
+      { type: 'companion.context', url: master, candidate_id: candidateId, target_tab_id: 0 },
+      { id: e.chrome.runtime.id, tab: { id: 0 }, url: coursePage },
+    );
+    assert.equal(denied.error.code, 'UNAUTHORIZED');
+
+    // Owned popup page with target_tab_id=0 succeeds using tab 0's verified frame scope.
+    const popupSender = { id: e.chrome.runtime.id, url: e.chrome.runtime.getURL('popup/popup.html?agent=1') };
+    const allowed = await e.message(
+      { type: 'companion.context', url: master, candidate_id: candidateId, target_tab_id: 0 },
+      popupSender,
+    );
+    assert.equal(allowed.ok, true);
+    assert.ok(allowed.data.reference);
+  });
 }

@@ -40,6 +40,31 @@
       browser_context: { ...item.browser_context, document_token: frame.document_token || null } })));
   }
 
+  function pickPreferredStream(candidates) {
+    const streams = candidates.filter(item => !item.browser_local && (item.kind === 'hls' || item.kind === 'dash'));
+    if (!streams.length) return null;
+    const rank = item => {
+      if (item.kind === 'dash') return 4000;
+      const info = media.hlsStreamInfo?.(item.media_url);
+      if (!info) return 3000;
+      if (info.role === 'master') return 5000;
+      if (info.role === 'unknown') return 3500;
+      if (info.role === 'variant') return 2000 + (info.height || 0);
+      return 500;
+    };
+    let best = null;
+    let bestScore = -1;
+    // Iterate newest-first so ties prefer the most recently observed stream (e.g. SPA lecture switch).
+    for (let idx = streams.length - 1; idx >= 0; idx--) {
+      const score = rank(streams[idx]);
+      if (score > bestScore) {
+        bestScore = score;
+        best = streams[idx];
+      }
+    }
+    return best;
+  }
+
   async function publish(tabId, state) {
     state.frames = state.frames.slice(-32);
     let remaining = media.MAX_CANDIDATES, dismissals = media.MAX_CANDIDATES;
@@ -47,7 +72,11 @@
       const frame = state.frames[position];
       const candidates = combined(frame).slice(0, remaining);
       const allowed = new Set(candidates.map(item => item.media_url));
-      frame.candidates = frame.candidates.filter(item => allowed.has(item.media_url));
+      // Retain browser-local (blob:) DOM candidates inside frame.candidates so revoking request
+      // observation restores DOM fallback cleanly and in-page overlay clicks can resolve to HLS/DASH.
+      frame.candidates = frame.candidates
+        .filter(item => allowed.has(item.media_url) || item.browser_local)
+        .slice(0, media.MAX_CANDIDATES);
       frame.requests = (frame.requests || []).filter(item => allowed.has(item.media_url));
       frame.dismissed = (frame.dismissed || []).slice(0, dismissals);
       remaining -= candidates.length; dismissals -= frame.dismissed.length;
@@ -108,10 +137,18 @@
       if (!selectedScope) return { success: false };
       const stored = await read([key(sender.tab.id)]);
       const state = stored[key(sender.tab.id)];
-      const candidate = state?.page_url === selectedScope.page_url && state.frames
-        .find(frame => frame.frame_id === selectedScope.browser_context.frame_id && frame.frame_url === selectedScope.frame_url)
-        && state.frames.flatMap(combined).find(item => item.browser_context.frame_id === selectedScope.browser_context.frame_id
-          && item.frame_url === selectedScope.frame_url && item.media_url === message.media_url);
+      const frame = state?.page_url === selectedScope.page_url && state.frames
+        .find(item => item.frame_id === selectedScope.browser_context.frame_id && item.frame_url === selectedScope.frame_url);
+      if (!frame) return { success: false };
+      const frameItems = combined(frame);
+      let candidate = frameItems.find(item => item.media_url === message.media_url) || null;
+      // If the user clicked the in-page overlay on an MSE blob: <video> element that was
+      // deduplicated in favor of an observed HLS/DASH manifest in the same frame, hand off
+      // that frame's preferred stream (preferring HLS master / DASH).
+      if (!candidate && typeof message.media_url === 'string' && message.media_url.startsWith('blob:')
+          && frame.candidates.some(item => item.browser_local && item.media_url === message.media_url)) {
+        candidate = pickPreferredStream(frameItems);
+      }
       if (!candidate) return { success: false };
       await save({ pendingVideoCandidate: candidate });
       return { success: true };

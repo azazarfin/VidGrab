@@ -121,7 +121,12 @@ document.addEventListener("DOMContentLoaded", () => {
   let probeNumber = 0;
   let actionBusy = false;
   const clientStatus = document.getElementById("client-status");
+  const agentTabBar = document.getElementById("agent-tab-bar");
+  const targetTabSelect = document.getElementById("target-tab-select");
+  const refreshTabsBtn = document.getElementById("refresh-tabs-btn");
   const checkRequestBtn = document.getElementById("check-request-btn");
+  let fullTabMode = false;
+  let ownTabId = null;
   const reviewRequestBtn = document.getElementById("review-request-btn");
   const loadMoreBtn = document.getElementById("load-more-btn");
   const jobsSummary = document.getElementById("jobs-summary");
@@ -849,7 +854,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       actions.appendChild(button);
     };
-    const selectedSource = () => ({ candidate_id: jobSources.get(task.id) || null });
+    const selectedSource = () => ({ candidate_id: jobSources.get(task.id) || null, ...(fullTabMode && Number.isInteger(activeTabId) ? { target_tab_id: activeTabId } : {}) });
     if (task.status === "waiting_for_auth") {
       if (headerRequired && !sources.length) addAction("Choose another source", chooseAnotherSource);
       else addAction(headerRequired ? "Share fresh context" : "Share fresh cookies", () => api.authenticate(task, selectedSource()),
@@ -1057,8 +1062,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     try {
       const custom_auth = collectModalCustomAuth();
+      const targetTabOpt = fullTabMode && Number.isInteger(activeTabId) ? { target_tab_id: activeTabId } : {};
       const [info] = await Promise.all([
-        api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...(custom_auth ? { custom_auth } : {}) }),
+        api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...targetTabOpt, ...(custom_auth ? { custom_auth } : {}) }),
         customNamingReady,
       ]);
       if (sequence !== probeNumber || currentProbedUrl !== url) return;
@@ -1312,7 +1318,9 @@ document.addEventListener("DOMContentLoaded", () => {
         formatId = optionAudioOnly.checked ? null : formatSelect.value || null;
         const selected = currentProbedData.formats?.find(format => format.format_id === formatId);
         if (selected && !optionAudioOnly.checked) probeId = currentProbedData.probe_id;
-        if (!optionAudioOnly.checked && selected?.vcodec && selected.vcodec !== "none" && (!selected.acodec || selected.acodec === "none")) {
+        const isNativeStreamFormat = selected?.container === "hls" || selected?.container === "dash"
+          || (typeof formatId === "string" && (formatId.startsWith("hls-") || formatId.startsWith("dash-")));
+        if (!optionAudioOnly.checked && !isNativeStreamFormat && selected?.vcodec && selected.vcodec !== "none" && (!selected.acodec || selected.acodec === "none")) {
           formatId += "+bestaudio/best";
         }
         const languages = Array.from(subtitleLangSelect.selectedOptions).map(option => option.value).filter(Boolean);
@@ -1332,8 +1340,9 @@ document.addEventListener("DOMContentLoaded", () => {
           (customTitleEdited && submittedTitle !== capturedTrimmed)
           || (Boolean(optionCustomNaming?.checked) && (customTitleEdited || submittedTitle === lastCustomTitle))
         );
+      const targetTabOpt = fullTabMode && Number.isInteger(activeTabId) ? { target_tab_id: activeTabId } : {};
       await api.startDownload(currentProbedUrl, formatId, finalTitle,
-        currentProbedData.thumbnail, options, { candidate_id: currentCandidate?.id || null, probe_id: probeId, ...(custom_auth ? { custom_auth } : {}) });
+        currentProbedData.thumbnail, options, { candidate_id: currentCandidate?.id || null, probe_id: probeId, ...targetTabOpt, ...(custom_auth ? { custom_auth } : {}) });
       if (shouldRememberCustomTitle) {
         await persistCustomNamingState({ [LAST_CUSTOM_TITLE_KEY]: submittedTitle });
       }
@@ -1380,21 +1389,51 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  function detectedDisplayRank(video) {
+    if (video.browser_local) return 500;
+    if (video.kind === "hls") {
+      const info = window.vidGrabMedia?.hlsStreamInfo?.(video.url);
+      if (info?.role === "master") return 6000;
+      if (info?.role === "unknown") return 5000;
+      if (info?.role === "variant") return 3000 + (info.height || 0);
+      if (info?.role === "audio") return 1500;
+      if (info?.role === "subtitle") return 1000;
+      return 4800;
+    }
+    if (video.kind === "dash") return 5500;
+    if (video.source === "page") return 4500;
+    return 2500;
+  }
+
+  function orderDetectedVideosForDisplay(videos) {
+    return videos
+      .map((video, index) => ({ video, index, rank: detectedDisplayRank(video) }))
+      .sort((left, right) => {
+        if (right.rank !== left.rank) return right.rank - left.rank;
+        if (left.video.source === "request" && right.video.source === "request") {
+          return right.index - left.index;
+        }
+        return left.index - right.index;
+      })
+      .map(entry => entry.video);
+  }
+
   function renderDetectedVideos(videos) {
-    detectedCandidates = videos;
-    for (const [job, source] of jobSources) if (!videos.some(candidate => candidate.id === source)) jobSources.delete(job);
+    const orderedVideos = orderDetectedVideosForDisplay(videos);
+    detectedCandidates = orderedVideos;
+    for (const [job, source] of jobSources) if (!orderedVideos.some(candidate => candidate.id === source)) jobSources.delete(job);
     renderAll();
     if (!detectedList) return;
 
-    badgeDetected.textContent = videos.length;
+    badgeDetected.textContent = orderedVideos.length;
     detectedList.innerHTML = "";
 
-    const currentUrls = new Set(videos.map(selectionKey));
+    const currentUrls = new Set(orderedVideos.map(selectionKey));
     for (const url of selectedDetectedUrls) {
       if (!currentUrls.has(url)) selectedDetectedUrls.delete(url);
     }
 
-    if (videos.length === 0) {
+    if (orderedVideos.length === 0) {
       detectedEmpty.style.display = "flex";
       detectedList.style.display = "none";
       if (detectedActions) detectedActions.style.display = "none";
@@ -1403,7 +1442,7 @@ document.addEventListener("DOMContentLoaded", () => {
       detectedList.style.display = "block";
       if (detectedActions) detectedActions.style.display = "flex";
 
-      videos.forEach((video) => {
+      orderedVideos.forEach((video) => {
         const card = document.createElement("div");
         card.className = "download-card";
 
@@ -1443,7 +1482,20 @@ document.addEventListener("DOMContentLoaded", () => {
         details.textContent = hostname;
         details.title = video.url;
         const kinds = { audio: "Audio", video: "Video", hls: "HLS", dash: "DASH", page: "Page", browser_stream: "Browser stream" };
-        card.querySelector(".card-status-badge").textContent = kinds[video.kind] || "Detected";
+        const hlsInfo = video.kind === "hls" && !video.browser_local ? window.vidGrabMedia?.hlsStreamInfo?.(video.url) : null;
+        let badgeLabel = kinds[video.kind] || "Detected";
+        if (hlsInfo) {
+          if (hlsInfo.role === "master") badgeLabel = "HLS Master";
+          else if (hlsInfo.role === "variant" && hlsInfo.qualityLabel) badgeLabel = "HLS " + hlsInfo.qualityLabel;
+          else if (hlsInfo.role === "audio") badgeLabel = "HLS Audio";
+          else if (hlsInfo.role === "subtitle") badgeLabel = "HLS Subtitles";
+        }
+        card.querySelector(".card-status-badge").textContent = badgeLabel;
+        card.dataset.vidgrabId = selectionKey(video);
+        card.dataset.vidgrabUrl = video.url;
+        card.dataset.vidgrabKind = video.kind || "video";
+        if (hlsInfo?.role) card.dataset.vidgrabRole = hlsInfo.role;
+        if (hlsInfo?.qualityLabel) card.dataset.vidgrabQuality = hlsInfo.qualityLabel;
         if (video.has_auth_headers) {
           const authBadge = document.createElement("span");
           authBadge.className = "card-status-badge auth-captured-badge";
@@ -1462,27 +1514,35 @@ document.addEventListener("DOMContentLoaded", () => {
           });
           card.querySelector(".card-actions").prepend(inspectAuthBtn);
         }
-        if (video.frame_url) {
+        if (hlsInfo) {
+          let frameHost = "";
+          if (video.frame_url) { try { frameHost = new URL(video.frame_url).hostname; } catch {} }
+          const pathLabel = hlsInfo.shortPath || hostname;
+          details.textContent = pathLabel && hostname && pathLabel !== hostname ? `${pathLabel} · ${hostname}` : (hostname || pathLabel);
+          details.title = [hlsInfo.pathname, hostname, frameHost && frameHost !== hostname ? "via " + frameHost : ""].filter(Boolean).join(" · ");
+        } else if (video.frame_url) {
           const frameHost = new URL(video.frame_url).hostname;
-          details.textContent = (video.browser_local ? "Page probe · " : "") + frameHost;
-          details.title = (video.observed_content_type || video.source || "Media") + " · " + frameHost;
+          details.textContent = (video.browser_local ? "Page probe · " : "") + (video.browser_local || !hostname ? frameHost : hostname);
+          details.title = (video.observed_content_type || video.source || "Media") + " · " + (hostname || frameHost);
         }
         checkbox.addEventListener("change", () => {
           if (checkbox.checked) selectedDetectedUrls.add(selectionKey(video));
           else selectedDetectedUrls.delete(selectionKey(video));
-          updateDetectedSelectionUI(videos);
+          updateDetectedSelectionUI(orderedVideos);
         });
 
         const dlBtn = card.querySelector(".download-detected-btn");
         dlBtn.title = video.browser_local ? "Check page for downloadable media" : "Choose media download options";
-        dlBtn.setAttribute("aria-label", dlBtn.title);
+        dlBtn.setAttribute("aria-label", video.browser_local
+          ? "Check page for downloadable media"
+          : `Download ${badgeLabel} ${video.title || "video"}`);
         dlBtn.addEventListener("click", () => { triggerProbe(video.url, false, video); });
 
         detectedList.appendChild(card);
       });
     }
 
-    updateDetectedSelectionUI(videos);
+    updateDetectedSelectionUI(orderedVideos);
   }
 
   function updateDetectedSelectionUI(videos) {
@@ -1548,8 +1608,9 @@ document.addEventListener("DOMContentLoaded", () => {
       for (const video of videos) {
         if (!selectedDetectedUrls.has(selectionKey(video))) continue;
         const audioOnly = batchOptionAudioOnly.checked;
+        const targetTabOpt = fullTabMode && Number.isInteger(activeTabId) ? { target_tab_id: activeTabId } : {};
         await api.startDownload(video.url, audioOnly ? "bestaudio/best" : batchQualitySelect.value || null,
-          video.title || null, null, { audio_only: audioOnly, audio_format: "mp3" }, { candidate_id: video.id || null });
+          video.title || null, null, { audio_only: audioOnly, audio_format: "mp3" }, { candidate_id: video.id || null, ...targetTabOpt });
         added++;
       }
       closeBatchModal();
@@ -1563,37 +1624,369 @@ document.addEventListener("DOMContentLoaded", () => {
     } finally { actionBusy = false; batchModalStartBtn.disabled = false; renderAll(); }
   });
 
+  // --- Browsing-Agent Full-Tab Mode & Privileged Extension Automation API ---
+  const urlParams = new URLSearchParams(window.location.search || "");
+  const explicitTabParam = urlParams.has("tabId") ? Number(urlParams.get("tabId")) : null;
+  const explicitPageUrlParam = (urlParams.get("pageUrl") || "").trim() || null;
+  const explicitAgentParam = urlParams.get("agent") === "1" || urlParams.has("tabId") || Boolean(explicitPageUrlParam);
+
+  function isInspectableWebTab(tab) {
+    return Boolean(tab && Number.isInteger(tab.id) && tab.id !== ownTabId && typeof tab.url === "string" && /^https?:\/\//iu.test(tab.url));
+  }
+
+  async function listInspectableTabs() {
+    if (typeof chrome === "undefined" || !chrome.tabs?.query) return [];
+    const allTabs = await new Promise(resolve => chrome.tabs.query({ currentWindow: true }, tabs => resolve(tabs || [])));
+    const webTabs = allTabs.filter(isInspectableWebTab);
+    const keys = webTabs.map(tab => `detected_videos_${tab.id}`);
+    const stored = keys.length && chrome.storage?.local?.get
+      ? await new Promise(resolve => chrome.storage.local.get(keys, value => resolve(value || {})))
+      : {};
+    return webTabs
+      .map(tab => {
+        const items = orderDetectedVideosForDisplay(stored[`detected_videos_${tab.id}`] || []);
+        return {
+          tab_id: tab.id,
+          url: tab.url,
+          title: tab.title || tab.url,
+          active: tab.active === true,
+          last_accessed: tab.lastAccessed || 0,
+          detected_count: items.length,
+          has_hls_master: items.some(v => v.kind === "hls" && window.vidGrabMedia?.hlsStreamInfo?.(v.url)?.role === "master"),
+        };
+      })
+      .sort((a, b) => {
+        if (b.detected_count !== a.detected_count) return b.detected_count - a.detected_count;
+        return (b.last_accessed || 0) - (a.last_accessed || 0);
+      });
+  }
+
+  async function refreshAgentTabSelector(preferredTabId = null) {
+    if (!fullTabMode || !agentTabBar || !targetTabSelect) return [];
+    const tabs = await listInspectableTabs();
+    agentTabBar.hidden = false;
+    targetTabSelect.innerHTML = "";
+    if (!tabs.length) {
+      targetTabSelect.appendChild(new Option("No open web tabs", ""));
+      return tabs;
+    }
+    for (const tab of tabs) {
+      const prefix = tab.detected_count ? `[${tab.detected_count}] ` : "";
+      const label = `${prefix}${tab.title}`.slice(0, 96);
+      targetTabSelect.appendChild(new Option(label, String(tab.tab_id)));
+    }
+    const chosen = (Number.isInteger(preferredTabId) && tabs.find(t => t.tab_id === preferredTabId))
+      || (explicitPageUrlParam && tabs.find(t => t.url === explicitPageUrlParam || t.url.startsWith(explicitPageUrlParam)))
+      || (Number.isInteger(activeTabId) && tabs.find(t => t.tab_id === activeTabId))
+      || tabs[0];
+    if (chosen) {
+      activeTabId = chosen.tab_id;
+      targetTabSelect.value = String(chosen.tab_id);
+      loadDetectedVideos();
+    }
+    return tabs;
+  }
+
+  if (targetTabSelect) {
+    targetTabSelect.addEventListener("change", () => {
+      const nextId = Number(targetTabSelect.value);
+      if (Number.isInteger(nextId) && nextId >= 0) {
+        activeTabId = nextId;
+        selectedDetectedUrls.clear();
+        loadDetectedVideos();
+      }
+    });
+  }
+  if (refreshTabsBtn) {
+    refreshTabsBtn.addEventListener("click", () => { void refreshAgentTabSelector(activeTabId); });
+  }
+
+  function parseFormatHeight(format) {
+    if (!format) return 0;
+    if (Number.isFinite(format.height) && format.height > 0) return format.height;
+    const res = String(format.resolution || "");
+    const dim = /(\d{3,4})\s*[xX]\s*(\d{3,4})/u.exec(res);
+    if (dim) return Number(dim[2]);
+    const p = /(\d{3,4})p/iu.exec(res);
+    if (p) return Number(p[1]);
+    return 0;
+  }
+
+  function resolveQualityFormat(formats, requestedQuality) {
+    const q = String(requestedQuality || "best").trim().toLowerCase();
+    if (!q || q === "best" || q === "default" || q === "highest") {
+      return { formatId: null, audioOnly: false };
+    }
+    if (q === "audio" || q === "audio_only" || q === "mp3") {
+      return { formatId: null, audioOnly: true };
+    }
+    const list = Array.isArray(formats) ? formats : [];
+    const exact = list.find(f => String(f.format_id || "").toLowerCase() === q);
+    if (exact) {
+      let fid = exact.format_id;
+      const isNative = exact.container === "hls" || exact.container === "dash"
+        || fid.startsWith("hls-") || fid.startsWith("dash-");
+      if (!isNative && exact.vcodec && exact.vcodec !== "none" && (!exact.acodec || exact.acodec === "none")) {
+        fid += "+bestaudio/best";
+      }
+      return { formatId: fid, audioOnly: false, matched: exact };
+    }
+    const capMatch = /^(\d{3,4})p?$/iu.exec(q);
+    if (capMatch && list.length) {
+      const cap = Number(capMatch[1]);
+      const withVideo = list
+        .filter(f => parseFormatHeight(f) > 0 && f.vcodec !== "none")
+        .sort((a, b) => (parseFormatHeight(b) - parseFormatHeight(a)) || ((b.tbr || 0) - (a.tbr || 0)));
+      const pick = withVideo.find(f => parseFormatHeight(f) <= cap) || withVideo.at(-1) || null;
+      if (pick) {
+        let fid = pick.format_id;
+        const isNative = pick.container === "hls" || pick.container === "dash"
+          || fid.startsWith("hls-") || fid.startsWith("dash-");
+        if (!isNative && pick.vcodec && pick.vcodec !== "none" && (!pick.acodec || pick.acodec === "none")) {
+          fid += "+bestaudio/best";
+        }
+        return { formatId: fid, audioOnly: false, matched: pick };
+      }
+      return { formatId: `bestvideo[height<=?${cap}]+bestaudio/best`, audioOnly: false };
+    }
+    return { formatId: requestedQuality, audioOnly: false };
+  }
+
+  function summarizeCandidate(video) {
+    const hlsInfo = video.kind === "hls" && !video.browser_local ? window.vidGrabMedia?.hlsStreamInfo?.(video.url) : null;
+    return {
+      id: video.id || null,
+      url: video.url,
+      page_url: video.page_url || null,
+      title: video.title || "",
+      kind: video.kind || "video",
+      role: hlsInfo?.role || null,
+      quality: hlsInfo?.qualityLabel || null,
+      short_path: hlsInfo?.shortPath || null,
+      source: video.source || null,
+      browser_local: video.browser_local === true,
+      has_auth_headers: video.has_auth_headers === true,
+      tab_id: video.browser_context?.tab_id ?? activeTabId,
+    };
+  }
+
+  // Privileged automation helper exposed ONLY inside the extension's own popup page.
+  window.vidGrabAgent = {
+    version: 1,
+    async listTabs() {
+      const tabs = await listInspectableTabs();
+      return { active_tab_id: activeTabId, full_tab_mode: fullTabMode, tabs };
+    },
+    async selectTab(tabId) {
+      if (!Number.isInteger(tabId) || tabId < 0) throw new Error("A valid tabId integer is required");
+      activeTabId = tabId;
+      if (targetTabSelect) targetTabSelect.value = String(tabId);
+      const items = await this.listDetected(tabId);
+      return { active_tab_id: activeTabId, detected: items };
+    },
+    async listDetected(tabId = null) {
+      const target = Number.isInteger(tabId) && tabId >= 0 ? tabId : activeTabId;
+      if (!Number.isInteger(target)) return [];
+      const key = `detected_videos_${target}`;
+      const result = await new Promise(resolve => chrome.storage.local.get([key], value => resolve(value || {})));
+      const ordered = orderDetectedVideosForDisplay(result[key] || []);
+      if (target === activeTabId) renderDetectedVideos(ordered);
+      return ordered.map(summarizeCandidate);
+    },
+    async status() {
+      const state = await api.sync(true);
+      const permissions = await api.getPermissions();
+      return {
+        connected: true,
+        active_tab_id: activeTabId,
+        full_tab_mode: fullTabMode,
+        settings: state.snapshot.settings.values,
+        settings_revision: state.snapshot.settings.revision,
+        counts: state.snapshot.counts,
+        component_versions: state.capabilities.component_versions,
+        permissions: {
+          request_observation_enabled: permissions.request_observation_enabled,
+          request_observation_granted: permissions.request_observation_granted,
+          request_observation_restart_required: permissions.request_observation_restart_required,
+          cookie_forwarding_enabled: permissions.cookie_forwarding_enabled,
+          native_granted: permissions.native_granted,
+        },
+        jobs: state.snapshot.jobs,
+      };
+    },
+    async probe(candidateOrUrl, { tabId = null, fresh = false } = {}) {
+      const target = Number.isInteger(tabId) && tabId >= 0 ? tabId : activeTabId;
+      let candidate = null;
+      let url = null;
+      if (typeof candidateOrUrl === "string" && isValidUrl(candidateOrUrl)) {
+        url = candidateOrUrl;
+      } else {
+        const key = `detected_videos_${target}`;
+        const result = await new Promise(resolve => chrome.storage.local.get([key], value => resolve(value || {})));
+        const ordered = orderDetectedVideosForDisplay(result[key] || []);
+        candidate = typeof candidateOrUrl === "string"
+          ? ordered.find(item => item.id === candidateOrUrl || item.url === candidateOrUrl) || null
+          : ordered[0] || null;
+        if (!candidate) throw new Error("No detected media candidate found for the target tab");
+        url = candidate.url;
+      }
+      const targetTabOpt = (fullTabMode || Number.isInteger(tabId)) && Number.isInteger(target) ? { target_tab_id: target } : {};
+      return api.probeUrl(url, { fresh, candidate_id: candidate?.id || null, ...targetTabOpt });
+    },
+    async download({
+      candidateId = null,
+      url = null,
+      tabId = null,
+      title = null,
+      quality = "best",
+      formatId = null,
+      audioOnly = false,
+      audioFormat = "mp3",
+      downloadSubtitles = false,
+      subtitleLangs = null,
+      subtitleFormat = "srt",
+      embedSubtitles = false,
+      embedThumbnail = false,
+      isPlaylist = false,
+      playlistItems = null,
+      fresh = false,
+    } = {}) {
+      const target = Number.isInteger(tabId) && tabId >= 0 ? tabId : activeTabId;
+      let candidate = null;
+      let mediaUrl = url;
+      if (!mediaUrl || candidateId) {
+        const key = `detected_videos_${target}`;
+        const result = await new Promise(resolve => chrome.storage.local.get([key], value => resolve(value || {})));
+        const ordered = orderDetectedVideosForDisplay(result[key] || []);
+        candidate = candidateId
+          ? ordered.find(item => item.id === candidateId) || null
+          : ordered[0] || null;
+        if (candidate) mediaUrl = candidate.url;
+      }
+      if (!mediaUrl || !isValidUrl(mediaUrl)) {
+        throw new Error("Provide a valid media URL or ensure media is detected on the target tab");
+      }
+      const targetTabOpt = (fullTabMode || Number.isInteger(tabId)) && Number.isInteger(target) ? { target_tab_id: target } : {};
+      const probe = await api.probeUrl(mediaUrl, { fresh, candidate_id: candidate?.id || null, ...targetTabOpt });
+      const resolved = formatId
+        ? { formatId, audioOnly: Boolean(audioOnly), matched: probe.formats?.find(f => f.format_id === formatId) || null }
+        : resolveQualityFormat(probe.formats, audioOnly ? "audio" : quality);
+      const finalAudioOnly = Boolean(audioOnly || resolved.audioOnly);
+      const finalFormatId = finalAudioOnly ? null : resolved.formatId;
+      const probeId = !finalAudioOnly && resolved.matched ? probe.probe_id : null;
+      const finalTitle = (typeof title === "string" && title.trim()) ? title.trim() : (probe.title || candidate?.title || null);
+      const options = {
+        audio_only: finalAudioOnly,
+        audio_format: audioFormat || "mp3",
+        download_subtitles: Boolean(downloadSubtitles),
+        subtitle_langs: Array.isArray(subtitleLangs) && subtitleLangs.length ? subtitleLangs : null,
+        subtitle_format: subtitleFormat || "srt",
+        embed_subtitles: Boolean(embedSubtitles),
+        embed_thumbnail: Boolean(embedThumbnail),
+        ...(isPlaylist ? { is_playlist: true } : {}),
+        ...(playlistItems ? { playlist_items: String(playlistItems) } : {}),
+      };
+      const enqueued = await api.startDownload(
+        mediaUrl,
+        finalFormatId,
+        finalTitle,
+        probe.thumbnail || null,
+        options,
+        { candidate_id: candidate?.id || null, probe_id: probeId, ...targetTabOpt }
+      );
+      await api.sync(true);
+      return {
+        enqueued,
+        url: mediaUrl,
+        title: finalTitle,
+        selected_format_id: finalFormatId,
+        matched_resolution: resolved.matched?.resolution || probe.formats?.[0]?.resolution || null,
+        available_formats: (probe.formats || []).slice(0, 10).map(f => ({
+          format_id: f.format_id, resolution: f.resolution, ext: f.ext,
+        })),
+      };
+    },
+    async listDownloads() {
+      const state = await api.sync(true);
+      return { counts: state.snapshot.counts, jobs: state.snapshot.jobs };
+    },
+    async updateSettings(patch) {
+      const state = await api.sync(true);
+      const result = await api.updateConfig(patch, state.snapshot.settings.revision);
+      await api.sync(true);
+      return result;
+    },
+    async controlDownload(jobId, action) {
+      const state = await api.sync(true);
+      const job = state.snapshot.jobs.find(j => j.id === jobId);
+      if (!job) throw new Error("Download job not found: " + jobId);
+      if (action === "pause") return api.pauseDownload(job);
+      if (action === "resume") return api.resumeDownload(job);
+      if (action === "cancel") return api.cancelDownload(job);
+      if (action === "retry") return api.retryDownload(job);
+      throw new Error("Unsupported action: " + action);
+    },
+  };
+
   // --- Startup ---
   connect();
 
-  if (typeof chrome !== "undefined" && chrome.tabs) {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs && tabs[0]) {
-        activeTabId = tabs[0].id;
-        loadDetectedVideos();
-        chrome.storage.local.get(["pendingVideoCandidate", "pendingVideoUrl", "detected_videos_" + activeTabId], result => {
-          const pending = result.pendingVideoCandidate;
-          if (pending) {
-            if (pending.browser_context?.tab_id !== activeTabId) return;
-            chrome.storage.local.remove(["pendingVideoCandidate", "pendingVideoUrl"]);
-            const selected = (result["detected_videos_" + activeTabId] || []).find(item => item.id === pending.id);
-            if (!selected || selected.page_url !== tabs[0].url) {
-              showClientStatus("The source page changed. Select media from the current tab.", true); return;
-            }
-            videoUrlInput.value = selected.url;
-            void triggerProbe(selected.url, false, selected);
-          } else if (isValidUrl(result.pendingVideoUrl)) {
-            chrome.storage.local.remove("pendingVideoUrl");
-            videoUrlInput.value = result.pendingVideoUrl;
-            void triggerProbe(result.pendingVideoUrl);
-          }
-        });
+  function finishTabStartup(targetTab) {
+    if (!targetTab) return;
+    activeTabId = targetTab.id;
+    loadDetectedVideos();
+    chrome.storage.local.get(["pendingVideoCandidate", "pendingVideoUrl", "detected_videos_" + activeTabId], result => {
+      const pending = result.pendingVideoCandidate;
+      if (pending) {
+        if (pending.browser_context?.tab_id !== activeTabId) return;
+        chrome.storage.local.remove(["pendingVideoCandidate", "pendingVideoUrl"]);
+        const selected = (result["detected_videos_" + activeTabId] || []).find(item => item.id === pending.id);
+        if (!selected || (targetTab.url && selected.page_url !== targetTab.url)) {
+          showClientStatus("The source page changed. Select media from the current tab.", true); return;
+        }
+        videoUrlInput.value = selected.url;
+        void triggerProbe(selected.url, false, selected);
+      } else if (isValidUrl(result.pendingVideoUrl)) {
+        chrome.storage.local.remove("pendingVideoUrl");
+        videoUrlInput.value = result.pendingVideoUrl;
+        void triggerProbe(result.pendingVideoUrl);
       }
     });
+  }
+
+  if (typeof chrome !== "undefined" && chrome.tabs) {
+    const startWithTabDetection = async () => {
+      let currentTab = null;
+      if (typeof chrome.tabs.getCurrent === "function") {
+        currentTab = await new Promise(resolve => chrome.tabs.getCurrent(tab => resolve(chrome.runtime.lastError ? null : tab || null)));
+      }
+      if (currentTab && Number.isInteger(currentTab.id)) {
+        ownTabId = currentTab.id;
+        fullTabMode = true;
+      } else if (explicitAgentParam) {
+        fullTabMode = true;
+      }
+
+      if (fullTabMode) {
+        document.documentElement.classList.add("full-tab-mode");
+        const preferredId = Number.isInteger(explicitTabParam) && explicitTabParam >= 0 ? explicitTabParam : null;
+        await refreshAgentTabSelector(preferredId);
+        if (explicitAgentParam) switchTab("detected");
+        return;
+      }
+
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        if (tabs && tabs[0]) finishTabStartup(tabs[0]);
+      });
+    };
+    void startWithTabDetection();
 
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName === "local" && activeTabId !== null && changes[`detected_videos_${activeTabId}`]) {
         renderDetectedVideos(changes[`detected_videos_${activeTabId}`].newValue || []);
+      }
+      if (areaName === "local" && fullTabMode && Object.keys(changes).some(k => k.startsWith("detected_videos_"))) {
+        void refreshAgentTabSelector(activeTabId);
       }
       if (areaName === "local" && changes.requestObservationEnabled) void refreshPermissions();
       if (areaName === "local" && (changes[CUSTOM_NAMING_ENABLED_KEY] || changes[LAST_CUSTOM_TITLE_KEY])) {

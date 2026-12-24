@@ -131,7 +131,7 @@
     if (!enabled || !Number.isInteger(details.tabId) || details.tabId < 0 || !Number.isInteger(details.frameId)
         || details.frameId < 0 || !media.httpUrl(details.url)) return;
     await markDelivered();
-    if (details.statusCode && (details.statusCode < 200 || details.statusCode >= 300)) return;
+    if (details.statusCode && details.statusCode !== 304 && (details.statusCode < 200 || details.statusCode >= 300)) return;
     const mime = media.contentType(details.responseHeaders?.find(item => item.name.toLowerCase() === 'content-type')?.value);
     const path = media.httpUrl(details.url).pathname;
     if (mime === 'video/mp2t' || /\.(?:ts|m4s|m4f|cmfv|cmfa)$/iu.test(path) || !media.mediaHint(details.url, mime)) return;

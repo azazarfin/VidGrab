@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VidGrab" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/chrome_blue</item>
+        <item name="colorOnPrimary">@color/chrome_toolbar</item>
+        <item name="colorSecondary">@color/vg_accent</item>
+        <item name="colorSurface">@color/chrome_menu_surface</item>
+        <item name="colorOnSurface">@color/chrome_text_primary</item>
+        <item name="colorSurfaceVariant">@color/chrome_omnibox</item>
+        <item name="colorOnSurfaceVariant">@color/chrome_text_muted</item>
+        <item name="colorOutline">@color/chrome_divider</item>
+        <item name="android:windowBackground">@color/chrome_bg</item>
+        <item name="android:statusBarColor">@color/chrome_toolbar</item>
+        <item name="android:navigationBarColor">@color/chrome_bg</item>
+        <item name="android:textColorPrimary">@color/chrome_text_primary</item>
+        <item name="android:textColorSecondary">@color/chrome_text_muted</item>
+    </style>
+</resources>

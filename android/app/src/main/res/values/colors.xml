@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Chrome Dark Browser Chrome Surface Tokens -->
+    <color name="chrome_bg">#1B1C1F</color>
+    <color name="chrome_toolbar">#202124</color>
+    <color name="chrome_toolbar_incognito">#1E1F24</color>
+    <color name="chrome_omnibox">#2D2F34</color>
+    <color name="chrome_omnibox_incognito">#2D2F39</color>
+    <color name="chrome_menu_surface">#26282E</color>
+    <color name="chrome_divider">#33363E</color>
+    <color name="chrome_blue">#8AB4F8</color>
+    <color name="chrome_text_primary">#E8EAED</color>
+    <color name="chrome_text_muted">#9AA0A6</color>
+
+    <!-- VidGrab Extension & Operate Downloader Tokens (matching desktop/DESIGN.md) -->
+    <color name="vg_bg_rail">#0B0E14</color>
+    <color name="vg_bg_canvas">#10141E</color>
+    <color name="vg_bg_panel">#161B28</color>
+    <color name="vg_bg_control">#1D2434</color>
+    <color name="vg_border">#283145</color>
+
+    <color name="vg_text_primary">#EEF1F8</color>
+    <color name="vg_text_muted">#9AA5BE</color>
+
+    <color name="vg_accent">#7C86FF</color>
+    <color name="vg_accent_tint">#247C86FF</color>
+    <color name="vg_overlay_bg">#E6151924</color>
+    <color name="vg_overlay_stroke">#807C86FF</color>
+
+    <color name="vg_success">#34D399</color>
+    <color name="vg_success_tint">#1F34D399</color>
+
+    <color name="vg_warning">#FBBF24</color>
+    <color name="vg_warning_tint">#1FFBBF24</color>
+
+    <color name="vg_error">#F87171</color>
+    <color name="vg_error_tint">#1FF87171</color>
+</resources>

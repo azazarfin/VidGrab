@@ -34,6 +34,11 @@
     </header>
 
     <p id="client-status" class="client-status" role="status" hidden></p>
+    <div class="agent-tab-bar" id="agent-tab-bar" hidden>
+      <label class="agent-tab-label" for="target-tab-select">Tab</label>
+      <select id="target-tab-select" class="form-select agent-tab-select" aria-label="Target browser tab"></select>
+      <button id="refresh-tabs-btn" class="text-button" type="button" aria-label="Refresh browser tabs">Refresh</button>
+    </div>
     <div class="recovery-bar" id="recovery-bar">
       <button id="check-request-btn" class="text-button" type="button" hidden>Check request</button>
       <button id="review-request-btn" class="text-button" type="button" hidden>Review request notices in Settings</button>
@@ -376,6 +381,7 @@
   </div>
 
   <!-- Scripts -->
+  <script src="../lib/media.js"></script>
   <script src="../lib/protocol.js"></script>
   <script src="../lib/api.js"></script>
   <script src="popup.js"></script>

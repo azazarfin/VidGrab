@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="22dp"
+    android:height="22dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sleek VidGrab Extension glyph: rounded extension badge with crisp download arrow -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="@color/vg_accent"
+        android:strokeWidth="1.75"
+        android:pathData="M6,3.5h12c1.38,0 2.5,1.12 2.5,2.5v12c0,1.38 -1.12,2.5 -2.5,2.5H6c-1.38,0 -2.5,-1.12 -2.5,-2.5V6c0,-1.38 1.12,-2.5 2.5,-2.5z" />
+    <path
+        android:fillColor="@color/vg_accent"
+        android:pathData="M11,7h2v5.2l2.1,-2.1 1.4,1.4 -4.5,4.5 -4.5,-4.5 1.4,-1.4 2.1,2.1zM8,16.5h8v1.5H8z" />
+</vector>

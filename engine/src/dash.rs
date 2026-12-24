@@ -5,6 +5,7 @@
 
 use crate::auth::AuthContext;
 use crate::downloader::{DownloadError, DownloadOutcome, ProgressUpdate};
+use crate::hls::{inherit_same_origin_query, strip_url_query};
 use crate::sanitizer::allocate_output_path;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -39,7 +40,9 @@ pub struct DashRepresentation {
     pub height: Option<u32>,
     pub fps: Option<f64>,
     pub init_url: Option<String>,
+    pub init_inherited_query: bool,
     pub segment_urls: Vec<String>,
+    pub segment_inherited_queries: Vec<bool>,
 }
 
 impl DashRepresentation {
@@ -427,16 +430,23 @@ fn format_dash_width(value: u64, format_spec: &str) -> String {
     value.to_string()
 }
 
-fn resolve_base(parent: &Url, node: &XmlNode) -> Url {
+fn resolve_base(parent: &Url, parent_inherited_query: bool, node: &XmlNode) -> (Url, bool) {
     if let Some(base_el) = node.first_child("BaseURL") {
         let raw = base_el.text.trim();
         if !raw.is_empty() {
-            if let Ok(joined) = parent.join(raw) {
-                return joined;
+            if let Ok(mut joined) = parent.join(raw) {
+                let inherited = inherit_same_origin_query(parent, &mut joined);
+                return (joined, inherited);
             }
         }
     }
-    parent.clone()
+    (parent.clone(), parent_inherited_query)
+}
+
+fn resolve_dash_uri(base: &Url, rel: &str) -> Option<(String, bool)> {
+    let mut joined = base.join(rel.trim()).ok()?;
+    let inherited = inherit_same_origin_query(base, &mut joined);
+    Some((joined.to_string(), inherited))
 }
 
 fn has_drm_protection(node: &XmlNode) -> bool {
@@ -522,7 +532,7 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
     let mpd_duration = root
         .attr("mediaPresentationDuration")
         .and_then(parse_iso8601_duration);
-    let mpd_base = resolve_base(&manifest_url, &root);
+    let (mpd_base, mpd_base_inherited) = resolve_base(&manifest_url, false, &root);
 
     let mut video_tracks = Vec::new();
     let mut audio_tracks = Vec::new();
@@ -533,14 +543,14 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
             .attr("duration")
             .and_then(parse_iso8601_duration)
             .or(mpd_duration);
-        let period_base = resolve_base(&mpd_base, period);
+        let (period_base, period_base_inherited) = resolve_base(&mpd_base, mpd_base_inherited, period);
 
         for aset in period.children_named("AdaptationSet") {
             if has_drm_protection(aset) {
                 saw_drm = true;
                 continue;
             }
-            let aset_base = resolve_base(&period_base, aset);
+            let (aset_base, aset_base_inherited) = resolve_base(&period_base, period_base_inherited, aset);
             let aset_mime = aset.attr("mimeType").unwrap_or("");
             let aset_content = aset.attr("contentType").unwrap_or("");
             let aset_codecs = aset.attr("codecs");
@@ -563,7 +573,7 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                     saw_drm = true;
                     continue;
                 }
-                let rep_base = resolve_base(&aset_base, rep);
+                let (rep_base, rep_base_inherited) = resolve_base(&aset_base, aset_base_inherited, rep);
                 let rep_id = rep
                     .attr("id")
                     .map(str::to_owned)
@@ -596,12 +606,17 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                     .unwrap_or_else(|| aset_tmpl.clone());
 
                 let mut init_url: Option<String> = None;
+                let mut init_inherited_query = false;
                 let mut segment_urls: Vec<String> = Vec::new();
+                let mut segment_inherited_queries: Vec<bool> = Vec::new();
 
                 if let Some(ref media_pat) = tmpl.media {
                     if let Some(ref init_pat) = tmpl.initialization {
                         let expanded = expand_dash_template(init_pat, &rep_id, bandwidth, None, None);
-                        init_url = rep_base.join(&expanded).ok().map(|u| u.to_string());
+                        if let Some((u, inherited)) = resolve_dash_uri(&rep_base, &expanded) {
+                            init_url = Some(u);
+                            init_inherited_query = inherited;
+                        }
                     }
 
                     if !tmpl.timeline.is_empty() {
@@ -636,8 +651,9 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                                     Some(cur_num),
                                     Some(cur_time),
                                 );
-                                if let Ok(u) = rep_base.join(&expanded) {
-                                    segment_urls.push(u.to_string());
+                                if let Some((u, inherited)) = resolve_dash_uri(&rep_base, &expanded) {
+                                    segment_urls.push(u);
+                                    segment_inherited_queries.push(inherited);
                                 }
                                 cur_time = cur_time.saturating_add(d);
                                 cur_num = cur_num.saturating_add(1);
@@ -661,15 +677,19 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                                 Some(num),
                                 Some(time),
                             );
-                            if let Ok(u) = rep_base.join(&expanded) {
-                                segment_urls.push(u.to_string());
+                            if let Some((u, inherited)) = resolve_dash_uri(&rep_base, &expanded) {
+                                segment_urls.push(u);
+                                segment_inherited_queries.push(inherited);
                             }
                         }
                     }
                 } else if let Some(seg_list) = rep.first_child("SegmentList").or_else(|| aset.first_child("SegmentList")) {
                     if let Some(init_el) = seg_list.first_child("Initialization") {
                         if let Some(src) = init_el.attr("sourceURL") {
-                            init_url = rep_base.join(src).ok().map(|u| u.to_string());
+                            if let Some((u, inherited)) = resolve_dash_uri(&rep_base, src) {
+                                init_url = Some(u);
+                                init_inherited_query = inherited;
+                            }
                         }
                     }
                     for seg_el in seg_list.children_named("SegmentURL") {
@@ -677,14 +697,16 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                             break;
                         }
                         if let Some(media) = seg_el.attr("media") {
-                            if let Ok(u) = rep_base.join(media) {
-                                segment_urls.push(u.to_string());
+                            if let Some((u, inherited)) = resolve_dash_uri(&rep_base, media) {
+                                segment_urls.push(u);
+                                segment_inherited_queries.push(inherited);
                             }
                         }
                     }
                 } else if rep.first_child("BaseURL").is_some() || aset.first_child("BaseURL").is_some() {
                     // Single-file SegmentBase / progressive BaseURL representation.
                     segment_urls.push(rep_base.to_string());
+                    segment_inherited_queries.push(rep_base_inherited);
                 }
 
                 if segment_urls.is_empty() {
@@ -709,7 +731,9 @@ pub fn parse_mpd(base_url: &str, xml_text: &str) -> Result<ParsedMpd, DownloadEr
                     height,
                     fps,
                     init_url,
+                    init_inherited_query,
                     segment_urls,
+                    segment_inherited_queries,
                 };
                 if kind == MediaKind::Audio {
                     audio_tracks.push(track);
@@ -806,13 +830,13 @@ pub fn mpd_to_probe_formats(parsed: &ParsedMpd, format_limit: usize) -> Vec<Valu
     formats
 }
 
-async fn fetch_dash_bytes(
+async fn fetch_dash_bytes_with_url(
     client: &Client,
     url: &str,
     auth: Option<&AuthContext>,
     cancelled: &AtomicBool,
     retries: usize,
-) -> Result<Vec<u8>, DownloadError> {
+) -> Result<(Vec<u8>, String), DownloadError> {
     let mut attempt = 0usize;
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -824,6 +848,7 @@ async fn fetch_dash_bytes(
         }
         match req.send().await {
             Ok(resp) => {
+                let final_url = resp.url().to_string();
                 let status = resp.status().as_u16();
                 if status == 401 || status == 403 {
                     return Err(DownloadError::auth_required(format!(
@@ -845,7 +870,7 @@ async fn fetch_dash_bytes(
                     return Err(DownloadError::permanent("HTTP_ERROR", format!("HTTP {status} fetching DASH segment")));
                 }
                 match resp.bytes().await {
-                    Ok(bytes) => return Ok(bytes.to_vec()),
+                    Ok(bytes) => return Ok((bytes.to_vec(), final_url)),
                     Err(err) if attempt < retries => {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
@@ -864,11 +889,47 @@ async fn fetch_dash_bytes(
     }
 }
 
+async fn fetch_dash_with_query_fallback(
+    client: &Client,
+    url: &str,
+    inherited_query: bool,
+    drop_inherited_query: &AtomicBool,
+    auth: Option<&AuthContext>,
+    cancelled: &AtomicBool,
+    retries: usize,
+) -> Result<Vec<u8>, DownloadError> {
+    if inherited_query && drop_inherited_query.load(Ordering::Acquire) {
+        if let Some(bare) = strip_url_query(url) {
+            return fetch_dash_bytes_with_url(client, &bare, auth, cancelled, retries)
+                .await
+                .map(|(b, _)| b);
+        }
+    }
+    match fetch_dash_bytes_with_url(client, url, auth, cancelled, retries).await {
+        Ok((bytes, _)) => Ok(bytes),
+        Err(err)
+            if inherited_query
+                && (err.code == "AUTH_REQUIRED"
+                    || (err.code == "HTTP_ERROR" && err.message.contains("HTTP 400"))) =>
+        {
+            if let Some(bare) = strip_url_query(url) {
+                if let Ok((bytes, _)) = fetch_dash_bytes_with_url(client, &bare, auth, cancelled, 0).await {
+                    drop_inherited_query.store(true, Ordering::Release);
+                    return Ok(bytes);
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_track(
     client: &Client,
     track: &DashRepresentation,
     auth: Option<&AuthContext>,
+    drop_inherited_query: Arc<AtomicBool>,
     out_file: &Path,
     work_dir: &Path,
     tag: &str,
@@ -883,28 +944,45 @@ async fn download_track(
 ) -> Result<(), DownloadError> {
     let mut init_bytes: Option<Vec<u8>> = None;
     if let Some(ref init_u) = track.init_url {
-        let data = fetch_dash_bytes(client, init_u, auth, &cancelled, 3).await?;
+        let data = fetch_dash_with_query_fallback(
+            client,
+            init_u,
+            track.init_inherited_query,
+            &drop_inherited_query,
+            auth,
+            &cancelled,
+            3,
+        )
+        .await?;
         downloaded_bytes.fetch_add(data.len() as u64, Ordering::AcqRel);
         init_bytes = Some(data);
     }
 
     let sem = Arc::new(Semaphore::new(concurrency.clamp(1, 16)));
+    let failed = Arc::new(AtomicBool::new(false));
     let seg_count = track.segment_urls.len();
     let mut handles = Vec::with_capacity(seg_count);
 
     for (idx, seg_url) in track.segment_urls.iter().cloned().enumerate() {
+        if cancelled.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+            break;
+        }
         let permit = sem
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| DownloadError::permanent("INTERNAL_ERROR", "Semaphore closed"))?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err(DownloadError::cancelled());
+        if cancelled.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+            drop(permit);
+            break;
         }
         let client = client.clone();
         let auth = auth.cloned();
+        let drop_inherited_query = drop_inherited_query.clone();
+        let inherited_query = track.segment_inherited_queries.get(idx).copied().unwrap_or(false);
         let seg_path = work_dir.join(format!("{tag}-{idx:06}.seg"));
         let cancelled = cancelled.clone();
+        let failed = failed.clone();
         let completed_units = completed_units.clone();
         let downloaded_bytes = downloaded_bytes.clone();
         let progress_cb = progress_cb.clone();
@@ -912,43 +990,71 @@ async fn download_track(
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let bytes = fetch_dash_bytes(&client, &seg_url, auth.as_ref(), &cancelled, 3).await?;
-            tokio::fs::write(&seg_path, &bytes)
-                .await
-                .map_err(|e| DownloadError::permanent("INTERNAL_ERROR", e.to_string()))?;
+            let res: Result<PathBuf, DownloadError> = async {
+                let bytes = fetch_dash_with_query_fallback(
+                    &client,
+                    &seg_url,
+                    inherited_query,
+                    &drop_inherited_query,
+                    auth.as_ref(),
+                    &cancelled,
+                    3,
+                )
+                .await?;
+                tokio::fs::write(&seg_path, &bytes)
+                    .await
+                    .map_err(|e| DownloadError::permanent("INTERNAL_ERROR", e.to_string()))?;
 
-            let done = completed_units.fetch_add(1, Ordering::AcqRel) + 1;
-            let total_b = downloaded_bytes.fetch_add(bytes.len() as u64, Ordering::AcqRel) + bytes.len() as u64;
-            let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
-            let speed = total_b as f64 / elapsed;
-            let pct = (done as f64 / total_units.max(1) as f64) * 95.0;
-            let eta = if done < total_units as u64 && done > 0 {
-                Some(elapsed * ((total_units as u64 - done) as f64 / done as f64))
-            } else {
-                None
-            };
-            progress_cb(ProgressUpdate {
-                status: "downloading",
-                progress: pct.min(95.0),
-                speed,
-                eta,
-                file_size: Some(total_b),
-                title: Some(title),
-            });
-            Ok::<PathBuf, DownloadError>(seg_path)
+                let done = completed_units.fetch_add(1, Ordering::AcqRel) + 1;
+                let total_b = downloaded_bytes.fetch_add(bytes.len() as u64, Ordering::AcqRel) + bytes.len() as u64;
+                let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
+                let speed = total_b as f64 / elapsed;
+                let pct = (done as f64 / total_units.max(1) as f64) * 95.0;
+                let eta = if done < total_units as u64 && done > 0 {
+                    Some(elapsed * ((total_units as u64 - done) as f64 / done as f64))
+                } else {
+                    None
+                };
+                progress_cb(ProgressUpdate {
+                    status: "downloading",
+                    progress: pct.min(95.0),
+                    speed,
+                    eta,
+                    file_size: Some(total_b),
+                    title: Some(title),
+                });
+                Ok(seg_path)
+            }
+            .await;
+            if res.is_err() {
+                failed.store(true, Ordering::Release);
+            }
+            res
         }));
     }
 
     let mut seg_paths = Vec::with_capacity(seg_count);
+    let mut first_error: Option<DownloadError> = None;
     for h in handles {
         match h.await {
             Ok(Ok(p)) => seg_paths.push(p),
-            Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(DownloadError::permanent("INTERNAL_ERROR", e.to_string())),
+            Ok(Err(e)) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(DownloadError::permanent("INTERNAL_ERROR", e.to_string()));
+                }
+            }
         }
     }
+    if let Some(e) = first_error {
+        return Err(e);
+    }
 
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || seg_paths.len() != seg_count {
         return Err(DownloadError::cancelled());
     }
 
@@ -992,9 +1098,11 @@ pub async fn download_dash_stream(
     cancelled: Arc<AtomicBool>,
     progress_cb: Arc<dyn Fn(ProgressUpdate) + Send + Sync>,
 ) -> Result<DownloadOutcome, DownloadError> {
-    let manifest_bytes = fetch_dash_bytes(client, mpd_url, auth, &cancelled, 2).await?;
+    let (manifest_bytes, effective_mpd_url) =
+        fetch_dash_bytes_with_url(client, mpd_url, auth, &cancelled, 2).await?;
     let manifest_text = String::from_utf8_lossy(&manifest_bytes);
-    let parsed = parse_mpd(mpd_url, &manifest_text)?;
+    let parsed = parse_mpd(&effective_mpd_url, &manifest_text)?;
+    let drop_inherited_query = Arc::new(AtomicBool::new(false));
 
     let selected_id = selected_format.map(|s| s.split('+').next().unwrap_or(s));
     let (chosen_video, chosen_audio): (Option<&DashRepresentation>, Option<&DashRepresentation>) = if audio_only {
@@ -1043,6 +1151,7 @@ pub async fn download_dash_stream(
                 client,
                 v,
                 auth,
+                drop_inherited_query.clone(),
                 &p,
                 &work_dir,
                 "v",
@@ -1067,6 +1176,7 @@ pub async fn download_dash_stream(
                 client,
                 a,
                 auth,
+                drop_inherited_query.clone(),
                 &p,
                 &work_dir,
                 "a",
@@ -1099,6 +1209,7 @@ pub async fn download_dash_stream(
                 let container_ext = if vext == "webm" { "mkv" } else { "mp4" };
                 let dest = allocate_output_path(output_dir, title, container_ext, transliterate_bangla);
                 let mut cmd = tokio::process::Command::new(ff);
+                crate::components::apply_process_tool_env(&mut cmd);
                 cmd.args(["-y", "-loglevel", "error", "-i"])
                     .arg(&vpath)
                     .arg("-i")
@@ -1142,6 +1253,7 @@ pub async fn download_dash_stream(
             (None, Some((apath, aext)), Some(ff)) if audio_only => {
                 let dest = allocate_output_path(output_dir, title, audio_format, transliterate_bangla);
                 let mut cmd = tokio::process::Command::new(ff);
+                crate::components::apply_process_tool_env(&mut cmd);
                 cmd.args(["-y", "-loglevel", "error", "-i"]).arg(&apath).arg("-vn");
                 match audio_format {
                     "mp3" => {
@@ -1263,5 +1375,141 @@ mod tests {
         let err = parse_mpd("https://cdn.example.com/drm.mpd", drm_mpd).unwrap_err();
         assert_eq!(err.code, "UNSUPPORTED_MEDIA");
         assert!(err.message.contains("DRM"));
+    }
+
+    #[test]
+    fn inherits_same_origin_query_token_in_dash_segments_without_cross_origin_leak() {
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <BaseURL>720p/</BaseURL>
+      <SegmentTemplate timescale="1000" initialization="init.m4s" media="seg-$Number$.m4s" startNumber="1" duration="4000"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <BaseURL>https://other-cdn.example.net/audio/</BaseURL>
+      <SegmentList>
+        <Initialization sourceURL="init.m4a"/>
+        <SegmentURL media="seg1.m4a"/>
+      </SegmentList>
+      <Representation id="a1" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let parsed = parse_mpd(
+            "https://cdn.example.com/vod/manifest.mpd?token=dir-tok&expires=1999999999",
+            mpd,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.video_tracks[0].init_url.as_deref(),
+            Some("https://cdn.example.com/vod/720p/init.m4s?token=dir-tok&expires=1999999999")
+        );
+        assert!(parsed.video_tracks[0].init_inherited_query);
+        assert_eq!(
+            parsed.video_tracks[0].segment_urls,
+            vec![
+                "https://cdn.example.com/vod/720p/seg-1.m4s?token=dir-tok&expires=1999999999",
+                "https://cdn.example.com/vod/720p/seg-2.m4s?token=dir-tok&expires=1999999999",
+            ]
+        );
+        assert_eq!(parsed.video_tracks[0].segment_inherited_queries, vec![true, true]);
+
+        // Cross-origin BaseURL must not receive the manifest's query token.
+        assert_eq!(
+            parsed.audio_tracks[0].init_url.as_deref(),
+            Some("https://other-cdn.example.net/audio/init.m4a")
+        );
+        assert!(!parsed.audio_tracks[0].init_inherited_query);
+        assert_eq!(
+            parsed.audio_tracks[0].segment_urls,
+            vec!["https://other-cdn.example.net/audio/seg1.m4a"]
+        );
+        assert_eq!(parsed.audio_tracks[0].segment_inherited_queries, vec![false]);
+    }
+
+    #[tokio::test]
+    async fn downloads_token_authenticated_dash_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let expected_qs = "token=HS256-dash&expires=1999999999";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
+                    let (status, ct, body): (&str, &str, Vec<u8>) = if qs != expected_qs {
+                        ("403 Forbidden", "text/plain", b"denied".to_vec())
+                    } else {
+                        match path {
+                            "/vod/manifest.mpd" => (
+                                "200 OK",
+                                "application/dash+xml",
+                                br#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="init.m4s" media="seg-$Number$.m4s" startNumber="1" duration="4000"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+                                    .to_vec(),
+                            ),
+                            "/vod/init.m4s" => ("200 OK", "video/iso.segment", b"INIT-".to_vec()),
+                            "/vod/seg-1.m4s" => ("200 OK", "video/iso.segment", b"S1-".to_vec()),
+                            "/vod/seg-2.m4s" => ("200 OK", "video/iso.segment", b"S2".to_vec()),
+                            _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                        }
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("vg-dash-token-{}", uuid::Uuid::new_v4()));
+        let client = Client::new();
+        let url = format!("http://127.0.0.1:{port}/vod/manifest.mpd?{expected_qs}");
+        let outcome = download_dash_stream(
+            &client,
+            &url,
+            None,
+            None,
+            &dir.join("out"),
+            &dir.join("tmp"),
+            "Token DASH Test",
+            false,
+            2,
+            None,
+            false,
+            "mp3",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .await
+        .expect("token-signed DASH download should succeed");
+
+        assert_eq!(std::fs::read(&outcome.file_path).unwrap(), b"INIT-S1-S2");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

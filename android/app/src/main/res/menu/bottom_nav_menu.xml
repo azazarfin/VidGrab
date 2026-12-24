@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/nav_browser"
+        android:icon="@drawable/ic_globe_24"
+        android:title="@string/nav_browser" />
+    <item
+        android:id="@+id/nav_queue"
+        android:icon="@drawable/ic_download_24"
+        android:title="@string/nav_queue" />
+    <item
+        android:id="@+id/nav_history"
+        android:icon="@drawable/ic_history_24"
+        android:title="@string/nav_history" />
+    <item
+        android:id="@+id/nav_tools"
+        android:icon="@drawable/ic_wrench_24"
+        android:title="@string/nav_tools" />
+</menu>

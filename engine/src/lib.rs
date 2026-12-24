@@ -67,6 +67,42 @@ impl RustEngine {
         self.core.set_change_listener(listener);
     }
 
+    pub fn inspect_tools(&self) -> tool_manager::ToolsStatusSnapshot {
+        tool_manager::inspect_tools(&self.core.data_dir, &self.core.tool_dirs)
+    }
+
+    pub fn refresh_tools(&self) -> components::MediaTools {
+        self.core.refresh_tools()
+    }
+
+    pub fn install_tool<F>(&self, tool_id: &str, on_progress: F) -> Result<String, String>
+    where
+        F: FnMut(tool_manager::ToolProgressEvent) + Send,
+    {
+        let data_dir = self.core.data_dir.clone();
+        let tool = tool_id.to_owned();
+        let res = self.runtime.block_on(async move {
+            match tool.as_str() {
+                "yt-dlp" => tool_manager::install_ytdlp(&data_dir, on_progress).await,
+                "ffmpeg" => tool_manager::install_ffmpeg(&data_dir, on_progress).await,
+                "quickjs" => tool_manager::install_quickjs(&data_dir, on_progress).await,
+                other => Err(format!("Unknown optional tool '{other}'")),
+            }
+        });
+        if res.is_ok() {
+            self.core.refresh_tools();
+            self.core.emit_change("status");
+        }
+        res
+    }
+
+    pub fn remove_managed_tool(&self, tool_id: &str) -> Result<bool, String> {
+        let removed = tool_manager::remove_managed_tool(&self.core.data_dir, tool_id)?;
+        self.core.refresh_tools();
+        self.core.emit_change("status");
+        Ok(removed)
+    }
+
     pub fn shutdown(&self) {
         self.core.stop_all_workers();
     }

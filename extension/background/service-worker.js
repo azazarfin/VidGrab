@@ -87,7 +87,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
           if (message.job_id !== null && message.job_id !== undefined && (typeof message.job_id !== 'string' || message.job_id.length > 256)) {
             throw { code: 'BAD_REQUEST', message: 'Invalid download identity' };
           }
-          respond({ ok: true, data: await api.prepareAuth(message.url, message.job_id || null, message.fresh === true, message.candidate_id ?? null, message.custom_auth ?? null) });
+          const targetTabId = Number.isInteger(message.target_tab_id) && message.target_tab_id >= 0 ? message.target_tab_id : null;
+          respond({ ok: true, data: await api.prepareAuth(message.url, message.job_id || null, message.fresh === true, message.candidate_id ?? null, message.custom_auth ?? null, targetTabId) });
         } else if (message.type === 'companion.captured_headers') {
           const tabId = Number.isInteger(message.tab_id) ? message.tab_id : null;
           const frameId = Number.isInteger(message.frame_id) ? message.frame_id : 0;

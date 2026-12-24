@@ -102,7 +102,13 @@ pub fn managed_tools_dir(data_dir: &Path) -> PathBuf {
 }
 
 fn current_platform_label() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+        "android-aarch64"
+    } else if cfg!(all(target_os = "android", target_arch = "x86_64")) {
+        "android-x86_64"
+    } else if cfg!(target_os = "android") {
+        "android-arm"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "linux-x86_64"
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         "linux-aarch64"
@@ -118,7 +124,10 @@ fn current_platform_label() -> &'static str {
 }
 
 fn ytdlp_asset_name() -> Option<&'static str> {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if cfg!(target_os = "android") {
+        // Pure-Python zipapp executed via bundled `libpython.so` (Android SELinux W^X compliant).
+        Some("yt-dlp")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("yt-dlp_linux")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("yt-dlp_linux_aarch64")
@@ -192,7 +201,18 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
 }
 
 fn probe_tool_version(path: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(path);
+    let mut cmd = if !crate::components::is_native_executable(path) {
+        if let Some(py) = crate::components::configured_python_bin(&[]) {
+            let mut c = Command::new(py);
+            c.arg(path);
+            c
+        } else {
+            Command::new(path)
+        }
+    } else {
+        Command::new(path)
+    };
+    crate::components::apply_std_tool_env(&mut cmd);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let output = cmd.args(args).output().ok()?;
@@ -247,7 +267,11 @@ pub fn inspect_tools(data_dir: &Path, extra_bundled_dirs: &[PathBuf]) -> ToolsSt
                 source: yt_source,
                 version: discovered.versions.get("yt-dlp").cloned(),
                 path: discovered.ytdlp.map(|p| p.to_string_lossy().into_owned()),
-                download_size_hint: "~30 MB".to_owned(),
+                download_size_hint: if cfg!(target_os = "android") {
+                    "~3 MB".to_owned()
+                } else {
+                    "~30 MB".to_owned()
+                },
                 license: "The Unlicense".to_owned(),
                 supported_on_platform: ytdlp_asset_name().is_some(),
             },
@@ -260,7 +284,11 @@ pub fn inspect_tools(data_dir: &Path, extra_bundled_dirs: &[PathBuf]) -> ToolsSt
                 source: ff_source,
                 version: discovered.versions.get("ffmpeg").cloned(),
                 path: discovered.ffmpeg.map(|p| p.to_string_lossy().into_owned()),
-                download_size_hint: "~85 MB".to_owned(),
+                download_size_hint: if cfg!(target_os = "android") {
+                    "Bundled".to_owned()
+                } else {
+                    "~85 MB".to_owned()
+                },
                 license: "GPL-3.0".to_owned(),
                 supported_on_platform: ffmpeg_pin().is_some(),
             },
@@ -273,7 +301,11 @@ pub fn inspect_tools(data_dir: &Path, extra_bundled_dirs: &[PathBuf]) -> ToolsSt
                 source: js_source,
                 version: discovered.versions.get("js-runtime").cloned(),
                 path: discovered.js_runtime.map(|(_, p)| p.to_string_lossy().into_owned()),
-                download_size_hint: "~2 MB".to_owned(),
+                download_size_hint: if cfg!(target_os = "android") {
+                    "Bundled".to_owned()
+                } else {
+                    "~2 MB".to_owned()
+                },
                 license: "MIT".to_owned(),
                 supported_on_platform: quickjs_pin().is_some(),
             },

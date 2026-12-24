@@ -1,0 +1,208 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@color/vg_bg_panel"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <!-- Extension Popup Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_extension_24" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="10dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="VidGrab Extension"
+                android:textColor="@color/vg_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_detected_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:textColor="@color/vg_text_muted"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btn_ext_rescan"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Rescan page"
+            android:src="@drawable/ic_reload_24" />
+
+        <ImageButton
+            android:id="@+id/btn_ext_tools"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Extension settings and tools"
+            android:src="@drawable/ic_wrench_24" />
+    </LinearLayout>
+
+    <!-- Live Active Downloads Mini-Strip -->
+    <LinearLayout
+        android:id="@+id/ll_ext_active_strip"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_input"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="10dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tv_ext_active_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="@color/vg_text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <ProgressBar
+                android:id="@+id/pb_ext_active"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="4dp"
+                android:layout_marginTop="5dp"
+                android:max="100"
+                android:progressTint="@color/vg_success" />
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_ext_view_active"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginStart="6dp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Queue"
+            android:textAllCaps="false"
+            android:textColor="@color/vg_accent"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Detected Streams on Current Tab -->
+    <TextView
+        android:id="@+id/tv_detected_empty"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginVertical="16dp"
+        android:gravity="center"
+        android:text="No streams detected on this page yet. Start playing a video or probe the current page URL."
+        android:textColor="@color/vg_text_muted"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/rv_detected_items"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:maxHeight="340dp" />
+
+    <!-- Direct Probe Page Button (when on any http page) -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btn_ext_probe_page"
+        style="@style/Widget.Material3.Button.OutlinedButton"
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:layout_marginTop="10dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:text="Probe current page URL with VidGrab"
+        android:textAllCaps="false"
+        android:textColor="@color/vg_text_primary"
+        android:textSize="12sp"
+        android:visibility="gone"
+        app:strokeColor="@color/vg_border" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginTop="12dp"
+        android:background="@color/vg_border" />
+
+    <!-- Compact Extension Footer Actions -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_ext_open_downloads"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Downloads"
+            android:textAllCaps="false"
+            android:textColor="@color/vg_text_primary"
+            android:textSize="12sp"
+            app:backgroundTint="@color/vg_bg_control" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_ext_open_history"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="History"
+            android:textAllCaps="false"
+            android:textColor="@color/vg_text_primary"
+            android:textSize="12sp"
+            app:backgroundTint="@color/vg_bg_control" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_ext_open_settings"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:text="Tools"
+            android:textAllCaps="false"
+            android:textColor="@color/vg_text_primary"
+            android:textSize="12sp"
+            app:backgroundTint="@color/vg_bg_control" />
+    </LinearLayout>
+</LinearLayout>

@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root_main_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/chrome_toolbar">
+
+    <!-- Layer 1: Full-Viewport Chrome Browser Shell (always kept live in memory) -->
+    <FrameLayout
+        android:id="@+id/browser_host_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/chrome_bg" />
+
+    <!-- Layer 2: Slide-Over VidGrab Downloads & Extension Tools Workspace -->
+    <LinearLayout
+        android:id="@+id/downloader_workspace_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/vg_bg_canvas"
+        android:clickable="true"
+        android:focusable="true"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="@color/vg_bg_rail"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="6dp">
+
+            <ImageButton
+                android:id="@+id/btn_workspace_back"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Back to browser"
+                android:src="@drawable/ic_back_24" />
+
+            <ImageView
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="2dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_extension_24" />
+
+            <TextView
+                android:id="@+id/tv_workspace_title"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:text="VidGrab Downloads"
+                android:textColor="@color/vg_text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <com.google.android.material.tabs.TabLayout
+            android:id="@+id/workspace_tabs"
+            android:layout_width="match_parent"
+            android:layout_height="42dp"
+            android:background="@color/vg_bg_rail"
+            app:tabIndicatorColor="@color/vg_accent"
+            app:tabIndicatorHeight="2dp"
+            app:tabMode="fixed"
+            app:tabSelectedTextColor="@color/vg_text_primary"
+            app:tabTextAppearance="@style/TextAppearance.Material3.LabelMedium"
+            app:tabTextColor="@color/vg_text_muted" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/vg_border" />
+
+        <FrameLayout
+            android:id="@+id/workspace_fragment_container"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="@color/vg_bg_canvas" />
+    </LinearLayout>
+</FrameLayout>

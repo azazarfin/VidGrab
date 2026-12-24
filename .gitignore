@@ -119,6 +119,8 @@ downloads/
 *.swo
 *~
 .kilo/
+.gemini/
+.agents/
 .impeccable/hook.cache.json
 scratch/
 /.handoff/

@@ -200,11 +200,16 @@
       });
     }
 
-    async selectedCandidate(url, identity, permission) {
+    async selectedCandidate(url, identity, permission, targetTabId = null) {
       if (identity === null) return null;
       if (typeof identity !== 'string' || !identity || identity.length > 128) throw failure('BAD_REQUEST', 'Invalid media selection');
-      const tabs = await new Promise(resolve => chrome.tabs.query({ active: true, currentWindow: true }, resolve));
-      const tab = tabs?.[0];
+      let tab = null;
+      if (Number.isInteger(targetTabId) && targetTabId >= 0 && chrome.tabs?.get) {
+        tab = await new Promise(resolve => chrome.tabs.get(targetTabId, value => resolve(chrome.runtime.lastError ? null : value)));
+      } else {
+        const tabs = await new Promise(resolve => chrome.tabs.query({ active: true, currentWindow: true }, resolve));
+        tab = tabs?.[0] || null;
+      }
       if (!Number.isInteger(tab?.id)) throw failure('BROWSER_CONTEXT_EXPIRED', 'Return to the source tab and select the media again');
       const key = 'detected_videos_' + tab.id;
       const candidate = (await stored([key]))[key]?.find(item => item.id === identity && item.url === url);
@@ -248,18 +253,20 @@
       return global.vidGrabObservation?.getCapturedHeaders?.(tabId, frameId, candidate.url) || { headers: {}, referer: null };
     }
 
-    async prepareAuth(url, jobId = null, fresh = false, candidateId = null, customAuth = null) {
+    async prepareAuth(url, jobId = null, fresh = false, candidateId = null, customAuth = null, targetTabId = null) {
       mediaUrl(url);
       const override = sanitizeCustomAuth(customAuth);
+      const normalizedTabId = Number.isInteger(targetTabId) && targetTabId >= 0 ? targetTabId : null;
       if (browserPage) {
         const payload = { type: 'companion.context', url, job_id: jobId, fresh, candidate_id: candidateId };
         if (override) payload.custom_auth = override;
+        if (normalizedTabId !== null) payload.target_tab_id = normalizedTabId;
         const response = await send(payload);
         if (!response?.ok) throw failure(response?.error?.code || 'APP_UNAVAILABLE', response?.error?.message || 'Browser authentication is unavailable');
         return response.data;
       }
       const permission = await this.getPermissions(url);
-      const candidate = await this.selectedCandidate(url, candidateId, permission);
+      const candidate = await this.selectedCandidate(url, candidateId, permission, normalizedTabId);
       if (!permission.cookie_forwarding_enabled && !candidate && !override) return null;
       if (candidate && (!permission.site_granted || [candidate.page_url, candidate.frame_url]
         .some(source => !permission.origins.some(pattern => originGranted(pattern, mediaUrl(source)))))) {
@@ -276,8 +283,13 @@
       let referer = candidate?.forwarded_referer || null;
       let sourceTab = null;
       if (!candidate) {
-        const tabs = await new Promise(resolve => chrome.tabs.query({ active: true, currentWindow: true }, resolve));
-        const tab = tabs?.[0];
+        let tab = null;
+        if (normalizedTabId !== null && chrome.tabs?.get) {
+          tab = await new Promise(resolve => chrome.tabs.get(normalizedTabId, value => resolve(chrome.runtime.lastError ? null : value)));
+        } else {
+          const tabs = await new Promise(resolve => chrome.tabs.query({ active: true, currentWindow: true }, resolve));
+          tab = tabs?.[0] || null;
+        }
         sourceTab = tab;
         if (global.vidGrabMedia.httpUrl(tab?.url)?.origin === new URL(url).origin) {
           const live = await this.frameEvidence(tab.id, 0);
@@ -348,15 +360,15 @@
       if (!this.session.state.capabilities.features.includes(feature)) throw failure('APP_INCOMPATIBLE', message);
     }
 
-    async probeUrl(url, { fresh = false, job_id = null, candidate_id = null, custom_auth = null } = {}) {
+    async probeUrl(url, { fresh = false, job_id = null, candidate_id = null, custom_auth = null, target_tab_id = null } = {}) {
       await this.requireFeature('probes.fresh', 'Update VidGrab to review media formats and refresh expired selections');
-      const context = await this.prepareAuth(url, job_id, fresh, candidate_id, custom_auth);
+      const context = await this.prepareAuth(url, job_id, fresh, candidate_id, custom_auth, target_tab_id);
       return this.session.read('probes.create', { url, format_limit: 40, entry_limit: 128,
         ...(fresh ? { fresh: true } : {}),
         ...(context ? { auth_ref: context.reference } : {}), ...(job_id ? { job_id } : {}) });
     }
 
-    async startDownload(url, formatId = null, title = null, thumbnailUrl = null, options = {}, { candidate_id = null, probe_id = null, custom_auth = null } = {}) {
+    async startDownload(url, formatId = null, title = null, thumbnailUrl = null, options = {}, { candidate_id = null, probe_id = null, custom_auth = null, target_tab_id = null } = {}) {
       mediaUrl(url);
       if (this.session.pending) throw failure('REQUEST_OUTCOME_UNKNOWN', 'Check the previous request before adding another download');
       const optionKeys = ['download_subtitles', 'subtitle_langs', 'subtitle_format', 'embed_subtitles', 'embed_thumbnail', 'is_playlist', 'playlist_items'];
@@ -364,7 +376,7 @@
         throw failure('UNSUPPORTED_OPTION', 'Change the save location and other download defaults in Settings');
       }
       if (probe_id !== null) await this.requireFeature('probes.fresh', 'Update VidGrab to download a reviewed media format');
-      const context = await this.prepareAuth(url, null, false, candidate_id, custom_auth);
+      const context = await this.prepareAuth(url, null, false, candidate_id, custom_auth, target_tab_id);
       const params = { url, format_id: formatId || null, title, thumbnail_url: thumbnailUrl,
         audio_only: options.audio_only === true, audio_format: options.audio_format || 'mp3',
         options: Object.fromEntries(optionKeys.filter(key => options[key] !== undefined).map(key => [key, options[key]])),
@@ -399,16 +411,16 @@
       return global.vidGrabNative.send('activate', {});
     }
 
-    async retryDownload(job, { candidate_id = null } = {}) {
+    async retryDownload(job, { candidate_id = null, target_tab_id = null } = {}) {
       if (this.session.pending) throw failure('REQUEST_OUTCOME_UNKNOWN', 'Check the previous request before retrying this download');
-      const context = await this.prepareAuth(job.url, job.id, true, candidate_id);
+      const context = await this.prepareAuth(job.url, job.id, true, candidate_id, null, target_tab_id);
       return this.session.mutate('downloads.action', { job_id: job.id, expected_revision: job.revision, action: 'retry',
         ...(context ? { auth_ref: context.reference } : {}) });
     }
 
-    async authenticate(job, { candidate_id = null } = {}) {
+    async authenticate(job, { candidate_id = null, target_tab_id = null } = {}) {
       if (this.session.pending) throw failure('REQUEST_OUTCOME_UNKNOWN', 'Check the previous request before sharing fresh browser context');
-      const context = await this.prepareAuth(job.url, job.id, true, candidate_id);
+      const context = await this.prepareAuth(job.url, job.id, true, candidate_id, null, target_tab_id);
       if (!context) throw failure('AUTH_REQUIRED', 'Sign in to the source site, enable cookie forwarding in Settings, then share fresh cookies here');
       return this.session.mutate('downloads.authenticate', { job_id: job.id, expected_revision: job.revision, auth_ref: context.reference });
     }
