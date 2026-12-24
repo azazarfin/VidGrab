@@ -104,7 +104,7 @@ fn selected_root(root: &Path, dirs: &UserDirs) -> io::Result<()> {
         }
     }
     if root.exists() {
-        crate::windows::check_owned(root)?;
+        crate::windows::check_install_owned(root)?;
     }
     Ok(())
 }
@@ -125,7 +125,7 @@ fn package_tree(root: &Path) -> io::Result<(BTreeMap<String, String>, BTreeSet<S
                     "Installed files and directories must not be reparse points",
                 ));
             }
-            crate::windows::check_owned(&path)?;
+            crate::windows::check_install_owned(&path)?;
             let name = path
                 .strip_prefix(root)
                 .map_err(invalid_data)?

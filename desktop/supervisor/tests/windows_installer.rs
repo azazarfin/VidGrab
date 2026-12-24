@@ -216,3 +216,34 @@ fn uninstall_refuses_an_unowned_package_before_changing_browser_connection() {
     assert!(!dirs.bridge_dir().exists());
     assert_eq!(std::fs::read(&layout.app).unwrap(), b"foreign bytes");
 }
+
+#[test]
+fn installer_record_accepts_default_fs_created_files_in_elevated_session() {
+    let root = Fixture::new();
+    let package = root.0.join("nsis extracted package");
+    let dirs = UserDirs {
+        home: root.0.join("home"),
+        data_home: root.0.join("local"),
+        config_home: root.0.join("local"),
+    };
+    application::prepare_install(&package, &dirs).unwrap();
+    // Mirror NSIS File extraction using default Win32 file security (which sets
+    // Owner = BUILTIN\Administrators in elevated sessions rather than TokenUser).
+    for relative in ["", "engine", "engine/_internal", "engine/_internal/tools"] {
+        std::fs::create_dir_all(package.join(relative)).unwrap();
+    }
+    for name in [
+        "vidgrab-desktop.exe",
+        "vidgrab-native-host.exe",
+        "engine/vidgrab-engine.exe",
+        "uninstall.exe",
+        "engine/_internal/tools/manifest.json",
+    ] {
+        std::fs::write(package.join(name), name.as_bytes()).unwrap();
+    }
+    application::record_installation(&package, &dirs).unwrap();
+    application::verify_installation(&package, &dirs).unwrap();
+    application::prepare_install(&package, &dirs).unwrap();
+    let layout = application::installer_layout(&package);
+    application::prepare_uninstall(&layout, &dirs).unwrap();
+}

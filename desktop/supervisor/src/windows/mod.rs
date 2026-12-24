@@ -6,7 +6,8 @@ mod security;
 pub use pipe::{pipe_path, same_user, Pipe, PipeListener};
 pub use process::activate;
 pub use security::{
-    check_directory, check_owned, create_private_file, is_private, private_directory,
+    check_directory, check_install_owned, check_owned, create_private_file, is_private,
+    private_directory,
 };
 pub(crate) use security::{wide, Handle};
 use std::fs::{File, OpenOptions};

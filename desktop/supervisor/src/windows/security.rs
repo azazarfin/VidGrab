@@ -88,6 +88,60 @@ pub(crate) fn user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
 pub(crate) fn current_sid() -> io::Result<Vec<u8>> {
     user_sid(unsafe { GetCurrentProcess() })
 }
+pub(crate) fn token_owner_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = Handle::new(token)?;
+    let mut size = 0;
+    unsafe {
+        GetTokenInformation(token.0, TokenOwner, null_mut(), 0, &mut size);
+    }
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut storage = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenOwner,
+            storage.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let token_owner = unsafe { &*storage.as_ptr().cast::<TOKEN_OWNER>() };
+    let length = unsafe { GetLengthSid(token_owner.Owner) };
+    let mut sid = vec![0u8; length as usize];
+    if unsafe { CopySid(length, sid.as_mut_ptr().cast(), token_owner.Owner) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sid)
+}
+pub(crate) fn current_token_owner_sid() -> io::Result<Vec<u8>> {
+    token_owner_sid(unsafe { GetCurrentProcess() })
+}
+fn builtin_administrators_sid() -> io::Result<Vec<u8>> {
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let mut sid = vec![0u8; size as usize];
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    sid.truncate(size as usize);
+    Ok(sid)
+}
 pub(crate) fn process_same_user(pid: u32) -> io::Result<bool> {
     let process = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     let peer = user_sid(process.0)?;
@@ -208,6 +262,20 @@ impl FileSecurity {
         let sid = current_sid()?;
         Ok(unsafe { EqualSid(self.owner, sid.as_ptr() as *mut c_void) } != 0)
     }
+    fn own_or_token_owner(&self) -> io::Result<bool> {
+        if self.own()? {
+            return Ok(true);
+        }
+        let owner_sid = current_token_owner_sid()?;
+        Ok(unsafe { EqualSid(self.owner, owner_sid.as_ptr() as *mut c_void) } != 0)
+    }
+    fn own_for_install(&self) -> io::Result<bool> {
+        if self.own_or_token_owner()? {
+            return Ok(true);
+        }
+        let admins_sid = builtin_administrators_sid()?;
+        Ok(unsafe { EqualSid(self.owner, admins_sid.as_ptr() as *mut c_void) } != 0)
+    }
 }
 impl Drop for FileSecurity {
     fn drop(&mut self) {
@@ -217,7 +285,17 @@ impl Drop for FileSecurity {
     }
 }
 pub fn check_owned(path: &Path) -> io::Result<()> {
-    if FileSecurity::read(path)?.own()? {
+    if FileSecurity::read(path)?.own_or_token_owner()? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "File belongs to another Windows user",
+        ))
+    }
+}
+pub fn check_install_owned(path: &Path) -> io::Result<()> {
+    if FileSecurity::read(path)?.own_for_install()? {
         Ok(())
     } else {
         Err(io::Error::new(
