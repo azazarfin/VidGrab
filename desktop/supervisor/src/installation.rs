@@ -188,7 +188,7 @@ fn bridge_config(layout: &Layout, dirs: &UserDirs) -> io::Result<InstalledConfig
     let config_path = dirs.config_path();
     let mut config = if config_path.exists() { InstalledConfig::load(&config_path)? } else {
         InstalledConfig { package_version: 1, app: layout.app.clone(), data_dir: dirs.data_home.join("vidgrab-p02/state"),
-            download_dir: dirs.home.join("Downloads/VidGrab-P02"), chrome_origin: chrome_origin().into(), firefox_id: firefox_id().into() }
+            download_dir: dirs.home.join("Downloads/VidGrab"), chrome_origin: chrome_origin().into(), firefox_id: firefox_id().into() }
     };
     config.app = layout.app.clone();
     config.validate()?;
@@ -1509,7 +1509,7 @@ mod tests {
         let layout = Layout::discover(&mounted.app, mounted.engine.parent().unwrap().parent().unwrap(), Some(&image)).unwrap();
         let result = register(&layout, &dirs);
         assert!(result.is_ok(), "The parent of a portable image is a user folder, not protected package storage: {result:?}");
-        assert_eq!(result.unwrap().download_dir, dirs.home.join("Downloads/VidGrab-P02"));
+        assert_eq!(result.unwrap().download_dir, dirs.home.join("Downloads/VidGrab"));
     }
 
     #[test]

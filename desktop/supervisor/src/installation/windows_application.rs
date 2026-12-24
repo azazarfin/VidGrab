@@ -186,17 +186,166 @@ pub fn verify_installation(root: &Path, dirs: &UserDirs) -> io::Result<()> {
     Ok(())
 }
 
+fn is_legacy_p02_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("VidGrab-P02"))
+}
+
+fn is_known_top_level_entry(name: &str, is_dir: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if is_dir {
+        matches!(lower.as_str(), "engine" | "extension" | "notices" | "resources")
+    } else {
+        matches!(
+            lower.as_str(),
+            "vidgrab-desktop.exe"
+                | "vidgrab-native-host.exe"
+                | "uninstall.exe"
+                | "webview2loader.dll"
+        ) || (lower.starts_with("vidgrab-") && (lower.ends_with(".exe") || lower.ends_with(".dll")))
+    }
+}
+
+/// Returns true only when `root` is a VidGrab-only installation tree (no foreign user files,
+/// no reparse points/junctions, and every entry is owned by this user or Administrators), so
+/// an interrupted/corrupted previous install or legacy `VidGrab-P02` folder can be cleaned
+/// automatically instead of blocking setup.
+fn is_cleanable_vidgrab_dir(root: &Path) -> io::Result<bool> {
+    fn check_subtree(directory: &Path, is_root: bool, saw_marker: &mut bool) -> io::Result<bool> {
+        check_directory(directory)?;
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(false);
+            }
+            if crate::windows::check_install_owned(&path).is_err() {
+                return Ok(false);
+            }
+            let is_dir = metadata.is_dir();
+            if is_root {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    return Ok(false);
+                };
+                if !is_known_top_level_entry(name, is_dir) {
+                    return Ok(false);
+                }
+                *saw_marker = true;
+            }
+            if is_dir {
+                if !check_subtree(&path, false, saw_marker)? {
+                    return Ok(false);
+                }
+            } else if !metadata.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    if !root.exists() {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    if crate::windows::check_install_owned(root).is_err() {
+        return Ok(false);
+    }
+    let mut saw_marker = false;
+    Ok(check_subtree(root, true, &mut saw_marker)? && saw_marker)
+}
+
+fn remove_cleanable_tree(root: &Path, remove_root: bool) -> io::Result<()> {
+    fn remove_children(directory: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(permission_denied(
+                    "Installed files and directories must not be reparse points",
+                ));
+            }
+            if metadata.is_dir() {
+                remove_children(&path)?;
+                fs::remove_dir(&path)?;
+            } else {
+                // Clear read-only attribute if present so Windows allows deletion.
+                let mut perms = metadata.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&path, perms);
+                }
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+    if !root.exists() {
+        return Ok(());
+    }
+    remove_children(root)?;
+    if remove_root {
+        fs::remove_dir(root)?;
+    }
+    Ok(())
+}
+
+fn read_receipt_for_install(dirs: &UserDirs) -> io::Result<Option<Receipt>> {
+    match read_receipt(dirs) {
+        Ok(saved) => Ok(saved),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_stale_receipt(dirs: &UserDirs) -> io::Result<()> {
+    let path = receipt_path(dirs);
+    if path.exists() {
+        check_destination(&path)?;
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+fn legacy_p02_candidates(root: &Path, dirs: &UserDirs, saved: Option<&Receipt>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        if cand != root
+            && is_legacy_p02_dir(&cand)
+            && !candidates.iter().any(|existing| existing == &cand)
+        {
+            candidates.push(cand);
+        }
+    };
+    if let Some(parent) = root.parent() {
+        push_unique(parent.join("VidGrab-P02"));
+    }
+    push_unique(dirs.data_home.join("Programs/VidGrab-P02"));
+    if let Some(saved) = saved {
+        push_unique(saved.root.clone());
+    }
+    candidates
+}
+
 pub fn verify_destination(root: &Path, dirs: &UserDirs) -> io::Result<()> {
     selected_root(root, dirs)?;
-    let saved = read_receipt(dirs)?;
+    let saved = read_receipt_for_install(dirs)?;
     if root.exists() && fs::read_dir(root)?.next().is_some() {
-        verify_installation(root, dirs)?;
+        if verify_installation(root, dirs).is_err() && !is_cleanable_vidgrab_dir(root)? {
+            verify_installation(root, dirs)?;
+        }
     } else if let Some(saved) = saved {
         check_directory(&saved.root)?;
         if saved.root.exists() && fs::read_dir(&saved.root)?.next().is_some() {
-            return Err(permission_denied(
-                "Uninstall the current copy before selecting another installation folder",
-            ));
+            let can_migrate_legacy =
+                is_legacy_p02_dir(&saved.root) && is_cleanable_vidgrab_dir(&saved.root)?;
+            if !can_migrate_legacy {
+                return Err(permission_denied(
+                    "Uninstall the current copy before selecting another installation folder",
+                ));
+            }
         }
     }
     Ok(())
@@ -205,7 +354,7 @@ pub fn verify_destination(root: &Path, dirs: &UserDirs) -> io::Result<()> {
 /// Called only by the trusted setup after its payload and uninstaller are written.
 pub fn record_installation(root: &Path, dirs: &UserDirs) -> io::Result<()> {
     selected_root(root, dirs)?;
-    read_receipt(dirs)?;
+    read_receipt_for_install(dirs)?;
     let (files, directories) = package_tree(root)?;
     if REQUIRED_FILES.iter().any(|name| !files.contains_key(*name)) {
         return Err(invalid_data(
@@ -229,8 +378,28 @@ pub fn record_installation(root: &Path, dirs: &UserDirs) -> io::Result<()> {
 
 pub fn prepare_install(root: &Path, dirs: &UserDirs) -> io::Result<()> {
     verify_destination(root, dirs)?;
+    let saved = read_receipt_for_install(dirs)?;
+    for legacy in legacy_p02_candidates(root, dirs, saved.as_ref()) {
+        if legacy.exists() && is_cleanable_vidgrab_dir(&legacy)? {
+            let layout = installer_layout(&legacy);
+            stop_running_if_needed(&layout, dirs)?;
+            remove_cleanable_tree(&legacy, true)?;
+            if saved.as_ref().is_some_and(|r| is_legacy_p02_dir(&r.root)) {
+                remove_stale_receipt(dirs)?;
+            }
+        }
+    }
     if root.exists() && fs::read_dir(root)?.next().is_some() {
-        prepare_uninstall(&installer_layout(root), dirs)?;
+        if verify_installation(root, dirs).is_ok() {
+            prepare_uninstall(&installer_layout(root), dirs)?;
+        } else if is_cleanable_vidgrab_dir(root)? {
+            let layout = installer_layout(root);
+            stop_running_if_needed(&layout, dirs)?;
+            remove_cleanable_tree(root, false)?;
+            remove_stale_receipt(dirs)?;
+        } else {
+            verify_installation(root, dirs)?;
+        }
     }
     Ok(())
 }
@@ -318,16 +487,7 @@ pub fn check_idle(dirs: &UserDirs) -> io::Result<()> {
     idle_lock(dirs).map(|_| ())
 }
 
-/// Used by NSIS before any installed file is replaced or removed. Never starts an owner.
-pub fn prepare_uninstall(layout: &Layout, dirs: &UserDirs) -> io::Result<()> {
-    verify_installation(
-        layout
-            .app
-            .parent()
-            .ok_or_else(|| invalid_data("Missing installation directory"))?,
-        dirs,
-    )?;
-    check_removal(dirs, false)?;
+fn stop_running_if_needed(layout: &Layout, dirs: &UserDirs) -> io::Result<()> {
     if idle_lock(dirs).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
         let config = InstalledConfig::load(&dirs.config_path())?.runtime(layout);
         let request = crate::protocol::Request {
@@ -359,6 +519,20 @@ pub fn prepare_uninstall(layout: &Layout, dirs: &UserDirs) -> io::Result<()> {
         }
     }
     let _lock = idle_lock(dirs)?;
+    Ok(())
+}
+
+/// Used by NSIS before any installed file is replaced or removed. Never starts an owner.
+pub fn prepare_uninstall(layout: &Layout, dirs: &UserDirs) -> io::Result<()> {
+    verify_installation(
+        layout
+            .app
+            .parent()
+            .ok_or_else(|| invalid_data("Missing installation directory"))?,
+        dirs,
+    )?;
+    check_removal(dirs, false)?;
+    stop_running_if_needed(layout, dirs)?;
     disconnect(dirs)?;
     autostart::remove_owned(dirs, Some(&layout.app))?;
     Ok(())

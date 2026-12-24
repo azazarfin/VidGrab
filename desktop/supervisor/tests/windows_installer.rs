@@ -247,3 +247,58 @@ fn installer_record_accepts_default_fs_created_files_in_elevated_session() {
     let layout = application::installer_layout(&package);
     application::prepare_uninstall(&layout, &dirs).unwrap();
 }
+
+#[test]
+fn prepare_install_auto_cleans_broken_aborted_vidgrab_install_and_legacy_p02() {
+    let root = Fixture::new();
+    let programs = root.0.join("Programs");
+    let legacy_p02 = programs.join("VidGrab-P02");
+    let target = programs.join("VidGrab");
+    let dirs = UserDirs {
+        home: root.0.join("home"),
+        data_home: root.0.join("local"),
+        config_home: root.0.join("local"),
+    };
+
+    // Simulate a leftover aborted VidGrab-P02 install (no receipt) AND partial broken files
+    // in the new VidGrab folder (plus a corrupt receipt file).
+    for dir in [&legacy_p02, &target] {
+        std::fs::create_dir_all(dir.join("engine/_internal/tools")).unwrap();
+        std::fs::create_dir_all(dir.join("extension")).unwrap();
+        std::fs::create_dir_all(dir.join("notices")).unwrap();
+        std::fs::write(dir.join("vidgrab-desktop.exe"), b"old broken exe").unwrap();
+        std::fs::write(dir.join("vidgrab-native-host.exe"), b"old broken host").unwrap();
+        std::fs::write(dir.join("uninstall.exe"), b"old broken uninst").unwrap();
+        std::fs::write(dir.join("engine/vidgrab-engine.exe"), b"old engine").unwrap();
+    }
+    let receipt_dir = dirs.data_home.join("vidgrab-p02/application");
+    vidgrab_supervisor::windows::private_directory(&receipt_dir).unwrap();
+    vidgrab_supervisor::windows::create_private_file(&receipt_dir.join("windows-installation.json"))
+        .unwrap()
+        .write_all(b"{corrupt")
+        .unwrap();
+
+    // Destination check & prepare_install must auto-clean both the legacy VidGrab-P02 folder
+    // and the broken files inside VidGrab without requiring manual deletion.
+    application::verify_destination(&target, &dirs).unwrap();
+    application::prepare_install(&target, &dirs).unwrap();
+    assert!(!legacy_p02.exists(), "Legacy VidGrab-P02 folder should be auto-removed");
+    assert!(
+        std::fs::read_dir(&target).unwrap().next().is_none(),
+        "Broken files inside VidGrab should be auto-cleaned before extraction"
+    );
+
+    // Fresh extraction & record_installation must now succeed cleanly.
+    std::fs::create_dir_all(target.join("engine/_internal/tools")).unwrap();
+    for name in [
+        "vidgrab-desktop.exe",
+        "vidgrab-native-host.exe",
+        "engine/vidgrab-engine.exe",
+        "uninstall.exe",
+        "engine/_internal/tools/manifest.json",
+    ] {
+        std::fs::write(target.join(name), name.as_bytes()).unwrap();
+    }
+    application::record_installation(&target, &dirs).unwrap();
+    application::verify_installation(&target, &dirs).unwrap();
+}
